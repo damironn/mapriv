@@ -11,13 +11,15 @@ import MailboxTab from './admin/MailboxTab';
 import UsersTab from './admin/UsersTab';
 import SettingsTab from './admin/SettingsTab';
 import JobsTab from './admin/JobsTab';
+import FilterTab from './admin/FilterTab';
 
-type Tab = 'checker' | 'accounts' | 'mailbox' | 'users' | 'settings' | 'jobs';
+type Tab = 'checker' | 'accounts' | 'mailbox' | 'filter' | 'users' | 'settings' | 'jobs';
 
 const TABS: Array<[Tab, string]> = [
   ['checker', 'Checker'],
   ['accounts', 'Accounts'],
   ['mailbox', 'Mailbox'],
+  ['filter', 'Filter'],
   ['users', 'Users'],
   ['settings', 'Settings'],
   ['jobs', 'Jobs'],
@@ -175,6 +177,7 @@ export default function Admin() {
             {tab === 'checker' && <CheckerTab onOpenInbox={openInbox} />}
             {tab === 'accounts' && <AccountsTab onOpenInbox={openInbox} />}
             {tab === 'mailbox' && <MailboxTab loginRequest={loginReq} />}
+            {tab === 'filter' && <FilterTab />}
             {tab === 'users' && <UsersTab />}
             {tab === 'settings' && <SettingsTab />}
             {tab === 'jobs' && <JobsTab />}

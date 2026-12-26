@@ -51,6 +51,7 @@ It checks IMAP `email:password` combos, stores the valid mailboxes in SQLite, pu
 
 **Admin panel**
 - Accounts: filter/search, pagination, publish toggle per row, **Publish all**, **Copy all** (`email|password|host:port`), **Delete all**, export, single delete.
+- Filter: paste a combo list, remove duplicates (by email / email+password / exact line), drop invalid lines, strip extra tokens (captcha, tags, spaces), then **Copy all** as clean `email:password`. Runs entirely in the browser, nothing is stored.
 - Mailbox viewer: login over IMAP, folders, search, read message, move to Trash / delete.
 - Users: create/edit/delete, role, quota, suspend, unlimited, quota reset.
 - Settings: runtime registry (see [Runtime settings](#runtime-settings)).
@@ -278,7 +279,7 @@ src/
   lib/       api.ts (fetch wrapper), types.ts, utils.ts, ui.ts (class helpers)
   components/ ui.tsx (Toast, Modal, Topbar, Stat), Code.tsx, TryIt.tsx, EmailReader.tsx
   pages/     FreeMail.tsx, Admin.tsx, DocsPage.tsx, StatusPage.tsx
-  pages/admin/ CheckerTab, AccountsTab, MailboxTab, UsersTab, SettingsTab, JobsTab
+  pages/admin/ CheckerTab, AccountsTab, MailboxTab, FilterTab, UsersTab, SettingsTab, JobsTab
 ```
 
 Testing:
