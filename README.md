@@ -377,6 +377,8 @@ sqlite3 data/mapriv.db ".backup 'backups/mapriv-$(date +%F).db'"
 ```
 mapriv/
 ├── assets/banner.png          README banner
+├── assets/social-preview.png  GitHub social preview (1280x640)
+├── LICENSE                    MIT
 ├── main.go                     env loading, bootstrap admin, HTTP server, graceful shutdown
 ├── Makefile                    ui / build / test / vet / run helpers
 ├── cmd/
@@ -434,3 +436,9 @@ Subcommands: `claim`, `messages`, `wait`, `otp`, `info`, `release`, `register`.
 go run ./cmd/setpass -user admin -pass 'new-password'   # reset a password
 go run ./cmd/fakeimap -addr 127.0.0.1:1993             # demo IMAP server
 ```
+
+---
+
+## License
+
+MIT. See [LICENSE](LICENSE).
