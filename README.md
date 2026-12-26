@@ -288,7 +288,7 @@ go vet ./...
 go test ./... -count=1
 ```
 
-AI agent skills (step-by-step instructions an agent can follow) live in `.claude/skills/`:
+AI agent skills (step-by-step instructions an agent can follow) live in `skills/` — a plain folder any assistant can read (`.claude/skills` is a symlink to it so Claude Code picks them up too):
 
 | Skill | Covers |
 | --- | --- |
