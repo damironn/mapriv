@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="320" viewBox="0 0 1200 320">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0c1018"/>
+      <stop offset="1" stop-color="#090b10"/>
+    </linearGradient>
+    <radialGradient id="glow1" cx="0.12" cy="-0.05" r="0.8">
+      <stop offset="0" stop-color="#6c8cff" stop-opacity="0.30"/>
+      <stop offset="1" stop-color="#6c8cff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow2" cx="1.02" cy="0.2" r="0.55">
+      <stop offset="0" stop-color="#a78bfa" stop-opacity="0.24"/>
+      <stop offset="1" stop-color="#a78bfa" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="mark" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#8ea4ff"/>
+      <stop offset="1" stop-color="#a78bfa"/>
+    </linearGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M32 0H0V32" fill="none" stroke="#ffffff" stroke-opacity="0.032" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <rect width="1200" height="320" fill="url(#bg)"/>
+  <rect width="1200" height="320" fill="url(#grid)"/>
+  <rect width="1200" height="320" fill="url(#glow1)"/>
+  <rect width="1200" height="320" fill="url(#glow2)"/>
+  <rect x="0.5" y="0.5" width="1199" height="319" fill="none" stroke="#1d2432"/>
+
+  <!-- logo -->
+  <g transform="translate(68, 72)">
+    <rect x="0" y="0" width="92" height="92" rx="23" fill="#12161f" stroke="url(#mark)" stroke-width="4"/>
+    <rect x="21" y="32" width="50" height="33" rx="6" fill="none" stroke="url(#mark)" stroke-width="4"/>
+    <path d="M24 37 L46 54 L68 37" fill="none" stroke="url(#mark)" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <!-- wordmark -->
+  <text x="188" y="128" font-family="DejaVu Sans, Arial, sans-serif" font-size="56" font-weight="bold" fill="#f2f5fb" letter-spacing="-1.5">Mapriv</text>
+  <text x="190" y="164" font-family="DejaVu Sans, Arial, sans-serif" font-size="19" fill="#98a2b5">Temp mail, IMAP checker and admin panel in one Go binary.</text>
+
+  <!-- stack chips -->
+  <g font-family="DejaVu Sans, Arial, sans-serif" font-size="14" font-weight="bold">
+    <rect x="68" y="212" width="58" height="34" rx="17" fill="#12161f" stroke="#263043"/>
+    <text x="97" y="234" fill="#aeb8cc" text-anchor="middle">Go</text>
+    <rect x="136" y="212" width="150" height="34" rx="17" fill="#12161f" stroke="#263043"/>
+    <text x="211" y="234" fill="#aeb8cc" text-anchor="middle">React + TypeScript</text>
+    <rect x="296" y="212" width="82" height="34" rx="17" fill="#12161f" stroke="#263043"/>
+    <text x="337" y="234" fill="#aeb8cc" text-anchor="middle">SQLite</text>
+    <rect x="388" y="212" width="122" height="34" rx="17" fill="#0f1a17" stroke="#1f5c46"/>
+    <text x="449" y="234" fill="#7ff0c8" text-anchor="middle">Live SSE inbox</text>
+    <rect x="520" y="212" width="118" height="34" rx="17" fill="#12161f" stroke="#263043"/>
+    <text x="579" y="234" fill="#aeb8cc" text-anchor="middle">OpenAPI 3.0</text>
+  </g>
+
+  <!-- terminal card -->
+  <g transform="translate(760, 66)">
+    <rect x="0" y="0" width="378" height="196" rx="16" fill="#0d1118" stroke="#222a38"/>
+    <circle cx="24" cy="24" r="4.5" fill="#f87171"/>
+    <circle cx="40" cy="24" r="4.5" fill="#fbbf24"/>
+    <circle cx="56" cy="24" r="4.5" fill="#34d399"/>
+    <line x1="1" y1="44" x2="377" y2="44" stroke="#1c2432"/>
+    <g font-family="DejaVu Sans Mono, monospace" font-size="14">
+      <text x="22" y="76" fill="#8ea4ff">POST</text>
+      <text x="68" y="76" fill="#dfe5f2">/api/public/session</text>
+      <text x="22" y="100" fill="#5b6577">200</text>
+      <text x="58" y="100" fill="#9aa6bb">{ email, token, expires_in }</text>
+      <text x="22" y="136" fill="#8ea4ff">GET</text>
+      <text x="58" y="136" fill="#dfe5f2">/session/{"{token}"}/events</text>
+      <text x="22" y="160" fill="#5b6577">SSE</text>
+      <text x="58" y="160" fill="#7ff0c8">hello</text>
+      <text x="102" y="160" fill="#5b6577">·</text>
+      <text x="114" y="160" fill="#7ff0c8">mail</text>
+      <text x="152" y="160" fill="#5b6577">·</text>
+      <text x="164" y="160" fill="#7ff0c8">expired</text>
+    </g>
+  </g>
+</svg>

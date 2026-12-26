@@ -1,0 +1,807 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Mapriv Free Mail API",
+    "version": "1.2.0",
+    "description": "Klaim mailbox publik hasil checker (lease eksklusif per sesi), baca pesan, tunggu email masuk (long-poll), dan ambil OTP / link verifikasi. Semua data mailbox berasal dari akun valid yang otomatis dipublikasikan."
+  },
+  "servers": [
+    {
+      "url": "/"
+    }
+  ],
+  "tags": [
+    {
+      "name": "Pool",
+      "description": "Statistik pool publik (agregat, tanpa daftar alamat)"
+    },
+    {
+      "name": "Session",
+      "description": "Klaim, info, dan release mailbox"
+    },
+    {
+      "name": "Messages",
+      "description": "Baca inbox, long-poll, ekstrak OTP/link"
+    }
+  ],
+  "paths": {
+    "/api/public/mailboxes": {
+      "get": {
+        "tags": [
+          "Pool"
+        ],
+        "summary": "Statistik pool",
+        "description": "Jumlah mailbox publik (total, available, in_use). Tidak pernah mengembalikan daftar alamat atau slug.",
+        "responses": {
+          "200": {
+            "description": "Statistik pool",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PoolStats"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/public/session": {
+      "post": {
+        "tags": [
+          "Session"
+        ],
+        "summary": "Klaim satu mailbox (eksklusif)",
+        "description": "Mengambil satu mailbox publik yang sedang tidak dipakai dan membuat sesi. Mailbox yang sama tidak akan diberikan ke pemanggil lain selama sesi aktif. Dibatasi public_claim_per_minute per IP (default 30); pool kosong → 503.",
+        "responses": {
+          "200": {
+            "description": "Sesi baru",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Session"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit klaim per IP tercapai",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Pool mailbox kosong",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/public/session/{token}": {
+      "get": {
+        "tags": [
+          "Session"
+        ],
+        "summary": "Info sesi (sliding renewal)",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Token"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Info sesi",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Session"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Token tidak dikenal / sesi kedaluwarsa",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/public/session/{token}/messages": {
+      "get": {
+        "tags": [
+          "Messages"
+        ],
+        "summary": "5 pesan terbaru (paging pakai offset)",
+        "description": "Mengembalikan maksimal 5 pesan terbaru (limit di-clamp ke 5). total tetap jumlah seluruh pesan di inbox; pesan lebih lama diambil dengan offset=5, 10, dst.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Token"
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Keyword (dicari di From/To/Subject lalu body)"
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Daftar pesan",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MessageList"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Token tidak dikenal / sesi kedaluwarsa",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Gagal membaca mailbox IMAP",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/public/session/{token}/message/{uid}": {
+      "get": {
+        "tags": [
+          "Messages"
+        ],
+        "summary": "Detail satu pesan + ekstrak OTP/link",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Token"
+          },
+          {
+            "name": "uid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            },
+            "description": "UID pesan dari /messages"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Detail pesan",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "message": {
+                      "$ref": "#/components/schemas/MessageDetail"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Token/sesi tidak valid",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Pesan tidak ditemukan / IMAP error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/public/session/{token}/otp": {
+      "get": {
+        "tags": [
+          "Messages"
+        ],
+        "summary": "Pesan terbaru yang cocok + OTP/link (sekali cek)",
+        "description": "Mengambil pesan terbaru yang cocok q dengan uid > after, lalu mengembalikan otp, codes, links dan message-nya. Kalau belum ada yang cocok → 200 dengan found:false.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Token"
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Keyword (opsional)"
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0
+            },
+            "description": "Hanya pesan dengan uid > after (0 = semua)"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Hasil ekstraksi",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OtpResult"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Token tidak dikenal / sesi kedaluwarsa",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/public/session/{token}/wait": {
+      "get": {
+        "tags": [
+          "Messages"
+        ],
+        "summary": "Long-poll menunggu pesan baru",
+        "description": "Polling inbox tiap 2 detik sampai ada pesan dengan uid > after (dan cocok q) atau timeout (maks 30 detik per panggilan).",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Token"
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0
+            }
+          },
+          {
+            "name": "timeout",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 20,
+              "minimum": 1,
+              "maximum": 30
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Pesan ditemukan atau timed_out:true",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OtpResult"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Token tidak dikenal / sesi kedaluwarsa",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/public/session/{token}/release": {
+      "post": {
+        "tags": [
+          "Session"
+        ],
+        "summary": "Akhiri sesi (kembalikan / pensiunkan mailbox)",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Token"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "permanent": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "true = mailbox tidak pernah kembali ke pool"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Sesi diakhiri",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "released": {
+                      "type": "boolean"
+                    },
+                    "permanent": {
+                      "type": "boolean"
+                    },
+                    "available": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/public/stats": {
+      "get": {
+        "tags": [
+          "Pool"
+        ],
+        "summary": "Statistik publik (agregat)",
+        "description": "Angka agregat untuk landing page dan halaman status: isi pool, total klaim yang pernah dilayani, jumlah cek, uptime.",
+        "responses": {
+          "200": {
+            "description": "Statistik",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PublicStats"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/public/session/{token}/events": {
+      "get": {
+        "tags": [
+          "Messages"
+        ],
+        "summary": "Server-Sent Events: push email baru",
+        "description": "Stream text/event-stream. Event: hello {email, expires_at, total, newest_uid}, mail {email, total, newest_uid, expires_at} saat inbox berubah, expired {error} kalau sesi berakhir. Polling IMAP tiap 3 detik, heartbeat tiap 15 detik.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Token"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Stream SSE",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Token tidak dikenal / sesi kedaluwarsa",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "parameters": {
+      "Token": {
+        "name": "token",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string"
+        },
+        "description": "Token sesi dari POST /api/public/session"
+      }
+    },
+    "schemas": {
+      "PoolStats": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "boolean"
+          },
+          "total": {
+            "type": "integer",
+            "description": "Mailbox publik yang masih aktif"
+          },
+          "available": {
+            "type": "integer",
+            "description": "Siap diklaim"
+          },
+          "in_use": {
+            "type": "integer",
+            "description": "Sedang dipegang sesi"
+          }
+        }
+      },
+      "Session": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "boolean"
+          },
+          "token": {
+            "type": "string"
+          },
+          "email": {
+            "type": "string"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expires_in": {
+            "type": "integer",
+            "description": "Detik tersisa; diperpanjang tiap kali sesi dipanggil"
+          },
+          "available": {
+            "type": "integer"
+          },
+          "endpoints": {
+            "type": "object",
+            "properties": {
+              "info": {
+                "type": "string"
+              },
+              "messages": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "release": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      },
+      "MessageEnvelope": {
+        "type": "object",
+        "properties": {
+          "uid": {
+            "type": "integer"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "from_name": {
+            "type": "string"
+          },
+          "from_addr": {
+            "type": "string"
+          },
+          "to": {
+            "type": "string"
+          },
+          "date": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer"
+          },
+          "unread": {
+            "type": "boolean"
+          },
+          "message_id": {
+            "type": "string"
+          }
+        }
+      },
+      "MessageList": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "boolean"
+          },
+          "token": {
+            "type": "string"
+          },
+          "email": {
+            "type": "string"
+          },
+          "folder": {
+            "type": "string",
+            "enum": [
+              "INBOX"
+            ]
+          },
+          "total": {
+            "type": "integer",
+            "description": "Jumlah seluruh pesan di inbox"
+          },
+          "offset": {
+            "type": "integer"
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Selalu <= 5"
+          },
+          "messages": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MessageEnvelope"
+            }
+          }
+        }
+      },
+      "MessageDetail": {
+        "type": "object",
+        "properties": {
+          "uid": {
+            "type": "integer"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "from_name": {
+            "type": "string"
+          },
+          "from_addr": {
+            "type": "string"
+          },
+          "to": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "addr": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "cc": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "date": {
+            "type": "string"
+          },
+          "date_raw": {
+            "type": "string"
+          },
+          "body_text": {
+            "type": "string"
+          },
+          "body_html": {
+            "type": "string",
+            "description": "Sudah disanitasi (script/iframe/event handler dibuang)"
+          },
+          "attachments": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "filename": {
+                  "type": "string"
+                },
+                "content_type": {
+                  "type": "string"
+                },
+                "size": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "otp": {
+            "type": "string",
+            "description": "Kandidat kode terbaik, kosong kalau ambigu / email pakai link"
+          },
+          "codes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "links": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "OtpResult": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "boolean"
+          },
+          "found": {
+            "type": "boolean"
+          },
+          "timed_out": {
+            "type": "boolean"
+          },
+          "email": {
+            "type": "string"
+          },
+          "otp": {
+            "type": "string"
+          },
+          "codes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "links": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "message": {
+            "$ref": "#/components/schemas/MessageDetail"
+          }
+        }
+      },
+      "Error": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "example": false
+          },
+          "error": {
+            "type": "string"
+          }
+        }
+      },
+      "PublicStats": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "boolean"
+          },
+          "pool": {
+            "type": "object",
+            "properties": {
+              "total": {
+                "type": "integer"
+              },
+              "available": {
+                "type": "integer"
+              },
+              "in_use": {
+                "type": "integer"
+              }
+            }
+          },
+          "claimed": {
+            "type": "integer",
+            "description": "Total klaim mailbox yang pernah dilayani"
+          },
+          "jobs": {
+            "type": "integer"
+          },
+          "checks": {
+            "type": "object",
+            "properties": {
+              "valid": {
+                "type": "integer"
+              },
+              "invalid": {
+                "type": "integer"
+              },
+              "total": {
+                "type": "integer"
+              }
+            }
+          },
+          "uptime_s": {
+            "type": "integer"
+          }
+        }
+      }
+    }
+  }
+}

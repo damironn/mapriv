@@ -1,0 +1,1358 @@
+package web
+
+import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"log"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/emersion/go-imap"
+	"github.com/emersion/go-imap/backend"
+	"github.com/emersion/go-imap/backend/memory"
+	"github.com/emersion/go-imap/client"
+	"github.com/emersion/go-imap/server"
+	"golang.org/x/crypto/bcrypt"
+
+	"mapriv/internal/checkrun"
+	"mapriv/internal/imapx"
+	"mapriv/internal/store"
+)
+
+const (
+	testEmail  = "username@test.local"
+	testPass   = "password"
+	testEmail2 = "user2@test.local"
+	testPass2  = "password2"
+	adminUser  = "admin"
+	adminPass  = "secret123"
+)
+
+// ── fake IMAP server ─────────────────────────────────────────────────────
+
+// aliasBackend maps test email addresses onto the memory backend's single user.
+type aliasBackend struct {
+	be       *memory.Backend
+	accounts map[string]string
+}
+
+func (b *aliasBackend) Login(_ *imap.ConnInfo, username, password string) (backend.User, error) {
+	if pw, ok := b.accounts[username]; ok && pw == password {
+		return b.be.Login(nil, "username", "password")
+	}
+	return b.be.Login(nil, username, password)
+}
+
+type litReader struct {
+	r *bytes.Reader
+	n int
+}
+
+func (l litReader) Read(p []byte) (int, error) { return l.r.Read(p) }
+func (l litReader) Len() int                   { return l.n }
+
+func litBytes(b []byte) imap.Literal { return litReader{r: bytes.NewReader(b), n: len(b)} }
+
+// appendFakeMail drops one message into the fake server's INBOX (used to test live push).
+func appendFakeMail(t *testing.T, host string, port int, subject, body string) {
+	t.Helper()
+	cl, err := client.DialWithDialerTLS(&net.Dialer{Timeout: 5 * time.Second},
+		fmt.Sprintf("%s:%d", host, port), &tls.Config{InsecureSkipVerify: true})
+	if err != nil {
+		t.Fatalf("dial fake imap: %v", err)
+	}
+	defer cl.Logout()
+	if err := cl.Login(testEmail, testPass); err != nil {
+		t.Fatalf("fake login: %v", err)
+	}
+	raw := "From: Verify <noreply@site.test>\r\n" +
+		"To: " + testEmail + "\r\n" +
+		"Subject: " + subject + "\r\n" +
+		"Date: " + time.Now().Format(time.RFC1123Z) + "\r\n" +
+		"MIME-Version: 1.0\r\n" +
+		"Content-Type: text/plain; charset=utf-8\r\n" +
+		"\r\n" + body + "\r\n"
+	if err := cl.Append("INBOX", nil, time.Now(), litBytes([]byte(raw))); err != nil {
+		t.Fatalf("append fake mail: %v", err)
+	}
+}
+
+func selfSignedCert(t *testing.T) tls.Certificate {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("key: %v", err)
+	}
+	tmpl := x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "mapriv-test"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		DNSNames:     []string{"localhost"},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("cert: %v", err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatalf("key der: %v", err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		t.Fatalf("keypair: %v", err)
+	}
+	return cert
+}
+
+const invoiceMsg = "From: Billing <billing@shop.test>\r\n" +
+	"To: username@test.local\r\n" +
+	"Subject: Invoice #42 ready\r\n" +
+	"Date: Mon, 02 Jan 2026 10:00:00 +0000\r\n" +
+	"Message-ID: <42@shop.test>\r\n" +
+	"MIME-Version: 1.0\r\n" +
+	"Content-Type: text/plain; charset=utf-8\r\n" +
+	"\r\n" +
+	"Your invoice #42 is ready. Total 120 USD.\r\n"
+
+// startFakeIMAP boots an in-memory TLS IMAP server with 2 messages in INBOX
+// and returns its 127.0.0.1 host and port.
+func startFakeIMAP(t *testing.T) (string, int) {
+	t.Helper()
+	cert := selfSignedCert(t)
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}})
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	be := memory.New()
+	srv := server.New(&aliasBackend{be: be, accounts: map[string]string{
+		testEmail: testPass, testEmail2: testPass2,
+	}})
+	srv.TLSConfig = &tls.Config{Certificates: []tls.Certificate{cert}}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		_ = ln.Close()
+	})
+
+	cl, err := client.DialWithDialerTLS(&net.Dialer{Timeout: 5 * time.Second}, ln.Addr().String(),
+		&tls.Config{InsecureSkipVerify: true})
+	if err != nil {
+		t.Fatalf("dial fake imap: %v", err)
+	}
+	defer cl.Logout()
+	if err := cl.Login("username", "password"); err != nil {
+		t.Fatalf("fake login: %v", err)
+	}
+	if err := cl.Create("Trash"); err != nil {
+		t.Fatalf("create Trash: %v", err)
+	}
+	if err := cl.Append("INBOX", nil, time.Now(), litBytes([]byte(invoiceMsg))); err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	addr := ln.Addr().(*net.TCPAddr)
+	return addr.IP.String(), addr.Port
+}
+
+// ── app harness ──────────────────────────────────────────────────────────
+
+type app struct {
+	t      *testing.T
+	srv    *httptest.Server
+	store  *store.Store
+	mgr    *checkrun.Manager
+	client *http.Client
+}
+
+func newApp(t *testing.T) (*app, string, int) {
+	t.Helper()
+	return newAppEnv(t, Env{DefaultDailyQuota: 1000, DBPath: "test.db"})
+}
+
+func newAppEnv(t *testing.T, env Env) (*app, string, int) {
+	t.Helper()
+	// Keep request logs out of `go test` output.
+	prevOut := log.Writer()
+	log.SetOutput(io.Discard)
+	t.Cleanup(func() { log.SetOutput(prevOut) })
+	oldTLS := imapx.TLSConfigFor
+	imapx.TLSConfigFor = func(string) *tls.Config { return &tls.Config{InsecureSkipVerify: true} }
+	t.Cleanup(func() { imapx.TLSConfigFor = oldTLS })
+
+	host, port := startFakeIMAP(t)
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { st.Close() })
+	if err := st.PutIMAPCache("test.local", host, port, "test"); err != nil {
+		t.Fatalf("seed cache: %v", err)
+	}
+	hash, _ := bcrypt.GenerateFromPassword([]byte(adminPass), bcrypt.MinCost)
+	if _, err := st.CreateUser(adminUser, string(hash), "Admin", "", "admin", 1000); err != nil {
+		t.Fatalf("admin: %v", err)
+	}
+	mgr := checkrun.New(st)
+	mgr.Pace = 0
+	s := New(st, mgr, env)
+	ts := httptest.NewServer(s)
+	t.Cleanup(ts.Close)
+	jar, _ := cookiejar.New(nil)
+	clientHTTP := &http.Client{Jar: jar, Timeout: 30 * time.Second}
+	return &app{t: t, srv: ts, store: st, mgr: mgr, client: clientHTTP}, host, port
+}
+
+func (a *app) do(method, path string, body any, bearer string) (int, map[string]any) {
+	a.t.Helper()
+	var rd io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			a.t.Fatalf("marshal: %v", err)
+		}
+		rd = bytes.NewReader(b)
+	}
+	req, err := http.NewRequest(method, a.srv.URL+path, rd)
+	if err != nil {
+		a.t.Fatalf("request: %v", err)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	resp, err := a.client.Do(req)
+	if err != nil {
+		a.t.Fatalf("%s %s: %v", method, path, err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	out := map[string]any{}
+	_ = json.Unmarshal(raw, &out)
+	return resp.StatusCode, out
+}
+
+func (a *app) mustOK(method, path string, body any, bearer string) map[string]any {
+	a.t.Helper()
+	code, out := a.do(method, path, body, bearer)
+	if code < 200 || code >= 300 {
+		a.t.Fatalf("%s %s -> %d: %v", method, path, code, out)
+	}
+	return out
+}
+
+func (a *app) waitIdle(timeout time.Duration) map[string]any {
+	a.t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		_, st := a.do("GET", "/get_status", nil, "")
+		if running, _ := st["running"].(bool); !running {
+			return st
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	a.t.Fatalf("checker did not finish in %s", timeout)
+	return nil
+}
+
+// ── tests ────────────────────────────────────────────────────────────────
+
+func TestFullFlow(t *testing.T) {
+	a, _, _ := newApp(t)
+
+	// Public list is empty before anything is published.
+	pub := a.mustOK("GET", "/api/public/mailboxes", nil, "")
+	if got := pub["total"].(float64); got != 0 {
+		t.Fatalf("expected 0 public mailboxes, got %v", got)
+	}
+
+	// Auth guard + login.
+	if code, _ := a.do("GET", "/auth/me", nil, ""); code != 401 {
+		t.Fatalf("expected 401 for anonymous /auth/me, got %d", code)
+	}
+	login := a.mustOK("POST", "/auth/login", map[string]string{"username": adminUser, "password": adminPass}, "")
+	if u := login["user"].(map[string]any); u["username"] != adminUser || u["is_admin"] != true {
+		t.Fatalf("unexpected login payload: %v", login)
+	}
+
+	// Checker: one valid combo, one invalid, no keywords.
+	a.mustOK("POST", "/start_check", map[string]string{
+		"combo": testEmail + ":" + testPass + "\n" + testEmail + ":wrongpass",
+	}, "")
+	st := a.waitIdle(20 * time.Second)
+	if st["valid_count"].(float64) != 1 || st["invalid_count"].(float64) != 1 {
+		t.Fatalf("unexpected counters: %v", st)
+	}
+	rows, _ := st["valid_emails"].([]any)
+	if len(rows) != 1 {
+		t.Fatalf("expected 1 valid row, got %v", st["valid_emails"])
+	}
+	row := rows[0].(map[string]any)
+	if row["email"] != testEmail {
+		t.Fatalf("unexpected valid email: %v", row)
+	}
+	if int(row["message_count"].(float64)) != 2 {
+		t.Fatalf("expected inbox count 2, got %v", row["message_count"])
+	}
+	accID := int(row["id"].(float64))
+	if accID <= 0 {
+		t.Fatalf("valid row has no persisted account id: %v", row)
+	}
+
+	// Wait for the job row to be finalized, then check history + stats.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		jobs := a.mustOK("GET", "/jobs", nil, "")
+		list := jobs["jobs"].([]any)
+		if len(list) > 0 && list[0].(map[string]any)["status"] == "completed" {
+			if list[0].(map[string]any)["valid"].(float64) != 1 {
+				t.Fatalf("job row valid count wrong: %v", list[0])
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("job never completed: %v", jobs)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	stats := a.mustOK("GET", "/admin/stats", nil, "")
+	checks := stats["stats"].(map[string]any)["checks"].(map[string]any)
+	if checks["valid_total"].(float64) != 1 || checks["invalid_total"].(float64) != 1 {
+		t.Fatalf("unexpected stats: %v", stats)
+	}
+
+	// Accounts list: valid results are auto-published to the free-mail pool.
+	accs := a.mustOK("GET", "/admin/accounts?status=valid", nil, "")
+	if accs["total"].(float64) != 1 {
+		t.Fatalf("expected 1 account, got %v", accs)
+	}
+	acc := accs["accounts"].([]any)[0].(map[string]any)
+	if acc["password"] != testPass {
+		t.Fatalf("admin account payload should include password: %v", acc)
+	}
+	if acc["is_public"] != true {
+		t.Fatalf("expected auto-publish for valid account: %v", acc)
+	}
+	slug, _ := acc["slug"].(string)
+	if slug == "" {
+		t.Fatalf("expected public slug")
+	}
+
+	// Public free-mail endpoints (anonymous, no cookies).
+	anonJar, _ := cookiejar.New(nil)
+	anon := &app{t: t, srv: a.srv, store: a.store, mgr: a.mgr, client: &http.Client{Jar: anonJar, Timeout: 30 * time.Second}}
+	pub = anon.mustOK("GET", "/api/public/mailboxes", nil, "")
+	if pub["total"].(float64) != 1 || pub["available"].(float64) != 1 {
+		t.Fatalf("expected 1 public / 1 available, got %v", pub)
+	}
+	if _, leaked := pub["mailboxes"]; leaked {
+		t.Fatalf("pool endpoint must not expose the address list: %v", pub)
+	}
+	// Legacy slug endpoints are gone; mailboxes are only readable via a session token.
+	if code, _ := anon.do("GET", "/api/public/mailbox/"+slug+"/messages", nil, ""); code != 404 {
+		t.Fatalf("expected legacy slug endpoint removed (404), got %d", code)
+	}
+	if code, _ := anon.do("GET", "/api/public/mailbox/"+slug+"/message/1", nil, ""); code != 404 {
+		t.Fatalf("expected legacy slug message endpoint removed (404), got %d", code)
+	}
+
+	// Keyword search run.
+	a.mustOK("POST", "/start_check", map[string]string{
+		"combo": testEmail + ":" + testPass, "keywords": "invoice",
+	}, "")
+	st = a.waitIdle(20 * time.Second)
+	if st["valid_with_keyword"].(float64) != 1 || st["valid_no_keyword"].(float64) != 0 {
+		t.Fatalf("expected keyword match, got %v", st)
+	}
+	kwRows := st["valid_emails"].([]any)
+	if kwRows[0].(map[string]any)["keyword_found"] != true || kwRows[0].(map[string]any)["total_keyword"].(float64) != 1 {
+		t.Fatalf("expected keyword count 1, got %v", kwRows[0])
+	}
+
+	// Valid text export.
+	txt := a.mustOK("GET", "/get_valid_text", nil, "")
+	if !strings.Contains(txt["text"].(string), testEmail+":"+testPass) {
+		t.Fatalf("valid text missing combo: %v", txt)
+	}
+
+	// Mailbox session: login, overview, messages, delete to Trash.
+	mbLogin := a.mustOK("POST", "/mailbox/login", map[string]string{"email": testEmail, "password": testPass}, "")
+	token := mbLogin["token"].(string)
+	overview := a.mustOK("GET", "/mailbox/overview", nil, token)
+	folders := overview["folders"].([]any)
+	if len(folders) == 0 {
+		t.Fatalf("expected folders, got %v", overview)
+	}
+	initial := overview["initial"].(map[string]any)
+	if initial["total"].(float64) != 2 {
+		t.Fatalf("expected 2 inbox messages in overview, got %v", initial)
+	}
+	// Search inside mailbox (subject/from/body fallback chain).
+	found := a.mustOK("GET", "/mailbox/messages?folder=INBOX&q=invoice", nil, token)
+	if found["total"].(float64) != 1 {
+		t.Fatalf("expected inbox search hit for invoice, got %v", found)
+	}
+	uid := int(found["messages"].([]any)[0].(map[string]any)["uid"].(float64))
+	del := a.mustOK("POST", "/mailbox/delete", map[string]any{
+		"folder": "INBOX", "uids": []any{uid}, "permanent": false,
+	}, token)
+	if del["moved"].(float64) != 1 || del["target"] != "Trash" {
+		t.Fatalf("expected move to Trash, got %v", del)
+	}
+	after := a.mustOK("GET", "/mailbox/messages?folder=INBOX", nil, token)
+	if after["total"].(float64) != 1 {
+		t.Fatalf("expected 1 message left in INBOX, got %v", after)
+	}
+	trash := a.mustOK("GET", "/mailbox/messages?folder=Trash", nil, token)
+	if trash["total"].(float64) != 1 {
+		t.Fatalf("expected message in Trash, got %v", trash)
+	}
+	// Wrong credentials → 401.
+	if code, _ := a.do("POST", "/mailbox/login", map[string]string{"email": testEmail, "password": "nope"}, ""); code != 401 {
+		t.Fatalf("expected 401 for bad mailbox login, got %d", code)
+	}
+
+	// Settings round-trip.
+	upd := a.mustOK("PATCH", "/admin/settings", map[string]any{"max_threads": 4, "allow_self_register": false}, "")
+	if len(upd["updated"].([]any)) != 2 {
+		t.Fatalf("unexpected settings update: %v", upd)
+	}
+	settings := a.mustOK("GET", "/admin/settings", nil, "")
+	for _, raw := range settings["settings"].([]any) {
+		item := raw.(map[string]any)
+		switch item["key"] {
+		case "max_threads":
+			if item["value"].(float64) != 4 {
+				t.Fatalf("max_threads not saved: %v", item)
+			}
+		case "allow_self_register":
+			if item["value"] != false {
+				t.Fatalf("allow_self_register not saved: %v", item)
+			}
+		}
+	}
+	// Register blocked now.
+	if code, _ := a.do("POST", "/auth/register", map[string]string{"username": "newuser", "password": "secret1"}, ""); code != 403 {
+		t.Fatalf("expected 403 register when disabled, got %d", code)
+	}
+
+	// Users CRUD.
+	created := a.mustOK("POST", "/admin/users", map[string]any{
+		"username": "budi", "password": "secret1", "name": "Budi", "role": "user",
+	}, "")
+	budi := created["user"].(map[string]any)
+	budiID := int(budi["id"].(float64))
+	if budi["daily_quota"].(float64) != 1000 {
+		t.Fatalf("expected default quota 1000, got %v", budi)
+	}
+	patched := a.mustOK("PATCH", fmt.Sprintf("/admin/users/%d", budiID), map[string]any{
+		"daily_quota": 5, "unlimited": true, "name": "Budi S",
+	}, "")
+	if patched["user"].(map[string]any)["unlimited"] != true {
+		t.Fatalf("user patch failed: %v", patched)
+	}
+	listUsers := a.mustOK("GET", "/admin/users?q=budi", nil, "")
+	if listUsers["total"].(float64) != 1 {
+		t.Fatalf("expected user search hit, got %v", listUsers)
+	}
+	a.mustOK("DELETE", fmt.Sprintf("/admin/users/%d", budiID), nil, "")
+
+	// Re-login as admin for the remaining assertions.
+	a.mustOK("POST", "/auth/login", map[string]string{"username": adminUser, "password": adminPass}, "")
+
+	// Unknown slug → 404.
+	code, _ := anon.do("GET", "/api/public/mailbox/deadbeef/messages", nil, "")
+	if code != 404 {
+		t.Fatalf("expected 404 for unknown slug, got %d", code)
+	}
+	// Admin can still withdraw a mailbox, and re-publish it.
+	a.mustOK("PATCH", fmt.Sprintf("/admin/accounts/%d", accID), map[string]any{"is_public": false}, "")
+	pub = anon.mustOK("GET", "/api/public/mailboxes", nil, "")
+	if pub["total"].(float64) != 0 {
+		t.Fatalf("expected 0 public after unpublish, got %v", pub)
+	}
+	a.mustOK("PATCH", fmt.Sprintf("/admin/accounts/%d", accID), map[string]any{"is_public": true}, "")
+	pub = anon.mustOK("GET", "/api/public/mailboxes", nil, "")
+	if pub["total"].(float64) != 1 {
+		t.Fatalf("expected 1 public after re-publish, got %v", pub)
+	}
+}
+
+func TestPermissions(t *testing.T) {
+	a, _, _ := newApp(t)
+	// Register a normal user (self-register is on by default).
+	a.mustOK("POST", "/auth/register", map[string]string{"username": "worker", "password": "secret1"}, "")
+	// Non-admin accounts cannot read credentials or drive the global checker.
+	for _, tc := range []struct {
+		method, path string
+		body         any
+	}{
+		{"GET", "/admin/users", nil},
+		{"POST", "/start_check", map[string]string{"combo": testEmail + ":" + testPass}},
+		{"POST", "/stop_check", map[string]any{}},
+		{"GET", "/get_status", nil},
+		{"GET", "/get_valid_text", nil},
+		{"GET", "/jobs", nil},
+		{"GET", "/debug_log", nil},
+		{"GET", "/debug_keyword", nil},
+		{"GET", "/detected_subdomains", nil},
+		{"GET", "/admin/accounts/export", nil},
+		{"PATCH", "/admin/accounts", map[string]any{"is_public": true}},
+		{"DELETE", "/admin/accounts", nil},
+	} {
+		code, out := a.do(tc.method, tc.path, tc.body, "")
+		if code != 403 {
+			t.Fatalf("%s %s: expected 403 for non-admin, got %d: %v", tc.method, tc.path, code, out)
+		}
+	}
+	// Anonymous (no cookie jar) stays 401.
+	anon := &app{t: t, srv: a.srv, store: a.store, mgr: a.mgr, client: &http.Client{Timeout: 10 * time.Second}}
+	if code, _ := anon.do("GET", "/get_status", nil, ""); code != 401 {
+		t.Fatalf("expected 401 for anonymous status, got %d", code)
+	}
+	// Admin can still manage the user and suspend it.
+	a.mustOK("POST", "/auth/login", map[string]string{"username": adminUser, "password": adminPass}, "")
+	users := a.mustOK("GET", "/admin/users?q=worker", nil, "")
+	uid := int(users["users"].([]any)[0].(map[string]any)["id"].(float64))
+	a.mustOK("PATCH", fmt.Sprintf("/admin/users/%d", uid), map[string]any{"daily_quota": 5, "unlimited": false}, "")
+	a.mustOK("PATCH", fmt.Sprintf("/admin/users/%d", uid), map[string]any{"is_active": false}, "")
+	if code, _ := a.do("POST", "/auth/login", map[string]string{"username": "worker", "password": "secret1"}, ""); code != 401 {
+		t.Fatalf("expected 401 for suspended user, got %d", code)
+	}
+}
+
+func TestPublicApiHardening(t *testing.T) {
+	a, _, _ := newApp(t)
+	a.mustOK("POST", "/auth/login", map[string]string{"username": adminUser, "password": adminPass}, "")
+	a.mustOK("POST", "/start_check", map[string]string{
+		"combo": testEmail + ":" + testPass + "\n" + testEmail2 + ":" + testPass2,
+	}, "")
+	if st := a.waitIdle(20 * time.Second); st["valid_count"].(float64) != 2 {
+		t.Fatalf("expected 2 valid, got %v", st)
+	}
+
+	// Pool endpoint exposes counts only — no addresses, no slugs.
+	anonJar, _ := cookiejar.New(nil)
+	anon := &app{t: t, srv: a.srv, store: a.store, mgr: a.mgr, client: &http.Client{Jar: anonJar, Timeout: 30 * time.Second}}
+	raw := anon.mustOK("GET", "/api/public/mailboxes", nil, "")
+	if raw["total"].(float64) != 2 || raw["available"].(float64) != 2 {
+		t.Fatalf("unexpected pool stats: %v", raw)
+	}
+	if strings.Contains(fmt.Sprint(raw), "test.local") {
+		t.Fatalf("pool endpoint leaked an address: %v", raw)
+	}
+	// Security headers on pages and API.
+	resp, err := anon.client.Get(a.srv.URL + "/")
+	if err != nil {
+		t.Fatalf("GET /: %v", err)
+	}
+	resp.Body.Close()
+	for h, want := range map[string]string{
+		"X-Content-Type-Options": "nosniff",
+		"Referrer-Policy":        "no-referrer",
+		"X-Frame-Options":        "DENY",
+	} {
+		if got := resp.Header.Get(h); got != want {
+			t.Fatalf("header %s = %q, want %q", h, got, want)
+		}
+	}
+
+	// Claim rate limit: 2 per minute → third claim is 429.
+	a.mustOK("PATCH", "/admin/settings", map[string]any{"public_claim_per_minute": 2}, "")
+	first := anon.mustOK("POST", "/api/public/session", nil, "")
+	second := anon.mustOK("POST", "/api/public/session", nil, "")
+	if first["email"] == second["email"] {
+		t.Fatalf("duplicate mailbox handed out: %v", first["email"])
+	}
+	code, out := anon.do("POST", "/api/public/session", nil, "")
+	if code != 429 {
+		t.Fatalf("expected 429 on third claim, got %d: %v", code, out)
+	}
+	// Releases still work while rate limited.
+	rel := anon.mustOK("POST", "/api/public/session/"+first["token"].(string)+"/release", map[string]any{"permanent": false}, "")
+	if rel["released"] != true {
+		t.Fatalf("release failed: %v", rel)
+	}
+	anon.mustOK("POST", "/api/public/session/"+second["token"].(string)+"/release", map[string]any{"permanent": false}, "")
+}
+
+func TestServePages(t *testing.T) {
+	a, _, _ := newApp(t)
+	for _, path := range []string{"/", "/admin", "/docs", "/docs/", "/status", "/static/favicon.svg", "/api/openapi.json", "/healthz"} {
+		resp, err := a.client.Get(a.srv.URL + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		minLen := 50
+		if path == "/healthz" {
+			minLen = 20 // small JSON payload
+		}
+		if resp.StatusCode != 200 || len(body) < minLen {
+			t.Fatalf("GET %s -> %d (%d bytes)", path, resp.StatusCode, len(body))
+		}
+		if path == "/" && !bytes.Contains(body, []byte(`<div id="root">`)) {
+			t.Fatalf("index page is not the React bundle")
+		}
+	}
+}
+
+func TestOpenAPISpec(t *testing.T) {
+	a, _, _ := newApp(t)
+	resp, err := a.client.Get(a.srv.URL + "/api/openapi.json")
+	if err != nil {
+		t.Fatalf("GET openapi: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || !strings.HasPrefix(resp.Header.Get("Content-Type"), "application/json") {
+		t.Fatalf("unexpected response: %d %s", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+	var spec struct {
+		OpenAPI string                    `json:"openapi"`
+		Paths   map[string]map[string]any `json:"paths"`
+		Info    struct{ Title string }    `json:"info"`
+	}
+	if err := json.Unmarshal(body, &spec); err != nil {
+		t.Fatalf("spec is not valid json: %v", err)
+	}
+	if !strings.HasPrefix(spec.OpenAPI, "3.") || spec.Info.Title == "" {
+		t.Fatalf("bad openapi header: %+v", spec)
+	}
+	for _, p := range []string{
+		"/api/public/mailboxes", "/api/public/session",
+		"/api/public/session/{token}", "/api/public/session/{token}/messages",
+		"/api/public/session/{token}/message/{uid}", "/api/public/session/{token}/otp",
+		"/api/public/session/{token}/wait", "/api/public/session/{token}/release",
+		"/api/public/stats", "/api/public/session/{token}/events",
+	} {
+		if _, ok := spec.Paths[p]; !ok {
+			t.Fatalf("openapi missing path %s", p)
+		}
+	}
+	// /docs is now part of the React SPA.
+	docsResp, err := a.client.Get(a.srv.URL + "/docs")
+	if err != nil {
+		t.Fatalf("GET /docs: %v", err)
+	}
+	docsBody, _ := io.ReadAll(docsResp.Body)
+	docsResp.Body.Close()
+	if docsResp.StatusCode != 200 || !bytes.Contains(docsBody, []byte(`<div id="root">`)) {
+		t.Fatalf("docs page broken: %d", docsResp.StatusCode)
+	}
+	// Health endpoint reports db status.
+	hz, err := a.client.Get(a.srv.URL + "/healthz")
+	if err != nil {
+		t.Fatalf("GET /healthz: %v", err)
+	}
+	var health struct {
+		OK     bool   `json:"ok"`
+		DB     string `json:"db"`
+		Uptime int    `json:"uptime_s"`
+	}
+	_ = json.NewDecoder(hz.Body).Decode(&health)
+	hz.Body.Close()
+	if hz.StatusCode != 200 || !health.OK || health.DB != "ok" {
+		t.Fatalf("unexpected health payload: %+v (%d)", health, hz.StatusCode)
+	}
+}
+
+func TestDetectProviderMapAndTestSubdomain(t *testing.T) {
+	a, _, _ := newApp(t)
+	a.mustOK("POST", "/auth/login", map[string]string{"username": adminUser, "password": adminPass}, "")
+	res := a.mustOK("POST", "/test_subdomain", map[string]string{"domain": "gmail.com"}, "")
+	srv := res["detected_server"].([]any)
+	if srv[0] != "imap.gmail.com" || int(srv[1].(float64)) != 993 {
+		t.Fatalf("unexpected gmail detection: %v", res)
+	}
+	servers := a.mustOK("GET", "/imap_servers", nil, "")
+	if int(servers["total"].(float64)) < 300 {
+		t.Fatalf("expected 300+ providers, got %v", servers["total"])
+	}
+	// Subdomain suffix match (e.g. student mail on a known domain).
+	res = a.mustOK("POST", "/test_subdomain", map[string]string{"domain": "mail.campus.ui.ac.id"}, "")
+	srv = res["detected_server"].([]any)
+	if srv[0] == "" {
+		t.Fatalf("expected suffix detection, got %v", res)
+	}
+	// Cached detection for the fake server domain.
+	res = a.mustOK("POST", "/test_subdomain", map[string]string{"domain": "test.local"}, "")
+	srv = res["detected_server"].([]any)
+	if srv[0] != "127.0.0.1" {
+		t.Fatalf("expected cached host, got %v", res)
+	}
+}
+
+func TestBackToBackStarts(t *testing.T) {
+	a, _, _ := newApp(t)
+	a.mustOK("POST", "/auth/login", map[string]string{"username": adminUser, "password": adminPass}, "")
+	a.mustOK("POST", "/start_check", map[string]string{"combo": testEmail + ":" + testPass}, "")
+	// Immediately start a second job while the first is still winding down.
+	a.mustOK("POST", "/start_check", map[string]string{"combo": testEmail + ":" + testPass}, "")
+	st := a.waitIdle(20 * time.Second)
+	if st["running"] == true {
+		t.Fatalf("manager still running after wait")
+	}
+	if st["total"].(float64) != 1 || st["total_checked"].(float64) != 1 {
+		t.Fatalf("expected counters for the new job, got %v", st)
+	}
+	jobs := a.mustOK("GET", "/jobs", nil, "")
+	list := jobs["jobs"].([]any)
+	if len(list) != 2 {
+		t.Fatalf("expected 2 jobs, got %d", len(list))
+	}
+	for _, raw := range list {
+		j := raw.(map[string]any)
+		if j["status"] == "running" {
+			t.Fatalf("job left running: %v", j)
+		}
+	}
+}
+
+func TestPublicSessionFlow(t *testing.T) {
+	a, _, _ := newApp(t)
+	a.mustOK("POST", "/auth/login", map[string]string{"username": adminUser, "password": adminPass}, "")
+	a.mustOK("POST", "/start_check", map[string]string{
+		"combo": testEmail + ":" + testPass + "\n" + testEmail2 + ":" + testPass2,
+	}, "")
+	st := a.waitIdle(20 * time.Second)
+	if st["valid_count"].(float64) != 2 {
+		t.Fatalf("expected 2 valid accounts, got %v", st)
+	}
+
+	anonJar, _ := cookiejar.New(nil)
+	anon := &app{t: t, srv: a.srv, store: a.store, mgr: a.mgr, client: &http.Client{Jar: anonJar, Timeout: 30 * time.Second}}
+
+	// Both valid accounts were auto-published to the pool.
+	pool := anon.mustOK("GET", "/api/public/mailboxes", nil, "")
+	if pool["total"].(float64) != 2 || pool["available"].(float64) != 2 {
+		t.Fatalf("expected 2 public / 2 available, got %v", pool)
+	}
+
+	// Claim #1 and #2 must be different mailboxes.
+	s1 := anon.mustOK("POST", "/api/public/session", nil, "")
+	email1 := s1["email"].(string)
+	token1 := s1["token"].(string)
+	if token1 == "" || email1 == "" {
+		t.Fatalf("claim #1 missing token/email: %v", s1)
+	}
+	if int(s1["available"].(float64)) != 1 {
+		t.Fatalf("expected 1 available after claim #1, got %v", s1["available"])
+	}
+	s2 := anon.mustOK("POST", "/api/public/session", nil, "")
+	email2 := s2["email"].(string)
+	token2 := s2["token"].(string)
+	if email2 == email1 {
+		t.Fatalf("duplicate mailbox handed out: %s == %s", email1, email2)
+	}
+	if int(s2["available"].(float64)) != 0 {
+		t.Fatalf("expected 0 available after claim #2, got %v", s2["available"])
+	}
+	// Pool exhausted → 503.
+	if code, out := anon.do("POST", "/api/public/session", nil, ""); code != 503 {
+		t.Fatalf("expected 503 when pool empty, got %d: %v", code, out)
+	}
+
+	// Session info + messages + detail over the session token.
+	info := anon.mustOK("GET", "/api/public/session/"+token1, nil, "")
+	if info["email"] != email1 || info["token"] != token1 {
+		t.Fatalf("unexpected session info: %v", info)
+	}
+	msgs := anon.mustOK("GET", "/api/public/session/"+token1+"/messages?limit=10", nil, "")
+	if msgs["total"].(float64) != 2 {
+		t.Fatalf("expected 2 messages in session inbox, got %v", msgs)
+	}
+	first := msgs["messages"].([]any)[0].(map[string]any)
+	if first["subject"] != "Invoice #42 ready" {
+		t.Fatalf("unexpected newest message in session inbox: %v", first)
+	}
+	uid := int(first["uid"].(float64))
+	detail := anon.mustOK("GET", fmt.Sprintf("/api/public/session/%s/message/%d", token1, uid), nil, "")
+	if msg := detail["message"].(map[string]any); !strings.Contains(msg["body_text"].(string), "invoice #42") {
+		t.Fatalf("unexpected session message body: %v", detail)
+	}
+	// Search within session.
+	hit := anon.mustOK("GET", "/api/public/session/"+token1+"/messages?q=invoice", nil, "")
+	if hit["total"].(float64) != 1 {
+		t.Fatalf("expected 1 search hit in session inbox, got %v", hit)
+	}
+
+	// Release #1 → it becomes available again and is the next one handed out.
+	rel := anon.mustOK("POST", "/api/public/session/"+token1+"/release", map[string]any{"permanent": false}, "")
+	if int(rel["available"].(float64)) != 1 {
+		t.Fatalf("expected 1 available after release, got %v", rel)
+	}
+	if code, _ := anon.do("GET", "/api/public/session/"+token1+"/messages", nil, ""); code != 404 {
+		t.Fatalf("expected 404 after release, got %d", code)
+	}
+	s3 := anon.mustOK("POST", "/api/public/session", nil, "")
+	if s3["email"] != email1 {
+		t.Fatalf("expected released mailbox %s to be reissued, got %s", email1, s3["email"])
+	}
+
+	// Permanent release retires mailbox #2 → it leaves the pool for good.
+	anon.mustOK("POST", "/api/public/session/"+token2+"/release", map[string]any{"permanent": true}, "")
+	pool = anon.mustOK("GET", "/api/public/mailboxes", nil, "")
+	if pool["total"].(float64) != 1 || pool["available"].(float64) != 0 || pool["in_use"].(float64) != 1 {
+		t.Fatalf("expected retired mailbox gone (1 public, 0 available, 1 in use), got %v", pool)
+	}
+	// Unknown token → 404.
+	if code, _ := anon.do("GET", "/api/public/session/nope", nil, ""); code != 404 {
+		t.Fatalf("expected 404 for unknown session token, got %d", code)
+	}
+}
+
+func TestPublicStatsAndEvents(t *testing.T) {
+	a, host, port := newApp(t)
+	a.mustOK("POST", "/auth/login", map[string]string{"username": adminUser, "password": adminPass}, "")
+	a.mustOK("POST", "/start_check", map[string]string{"combo": testEmail + ":" + testPass}, "")
+	a.waitIdle(20 * time.Second)
+
+	anonJar, _ := cookiejar.New(nil)
+	anon := &app{t: t, srv: a.srv, store: a.store, mgr: a.mgr, client: &http.Client{Jar: anonJar, Timeout: 30 * time.Second}}
+
+	// Aggregate stats before any claim.
+	st := anon.mustOK("GET", "/api/public/stats", nil, "")
+	pool := st["pool"].(map[string]any)
+	if pool["total"].(float64) != 1 || pool["available"].(float64) != 1 || pool["in_use"].(float64) != 0 {
+		t.Fatalf("unexpected stats pool: %v", st)
+	}
+	checks := st["checks"].(map[string]any)
+	if st["claimed"].(float64) != 0 || checks["total"].(float64) != 1 {
+		t.Fatalf("unexpected stats counters: %v", st)
+	}
+
+	s1 := anon.mustOK("POST", "/api/public/session", nil, "")
+	token := s1["token"].(string)
+	st = anon.mustOK("GET", "/api/public/stats", nil, "")
+	if st["claimed"].(float64) != 1 {
+		t.Fatalf("expected claimed=1 after one claim, got %v", st["claimed"])
+	}
+
+	// Unknown token must not open a stream.
+	if code, _ := anon.do("GET", "/api/public/session/nope/events", nil, ""); code != 404 {
+		t.Fatalf("expected 404 for unknown token on events, got %d", code)
+	}
+
+	// SSE: hello on connect, then expired once the session is released.
+	sseClient := &http.Client{Timeout: 15 * time.Second}
+	req, _ := http.NewRequest("GET", a.srv.URL+"/api/public/session/"+token+"/events", nil)
+	resp, err := sseClient.Do(req)
+	if err != nil {
+		t.Fatalf("open events stream: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("bad events response: %d %q", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+	events := make(chan string, 32)
+	go func() {
+		defer close(events)
+		buf := make([]byte, 2048)
+		var acc string
+		for {
+			n, rerr := resp.Body.Read(buf)
+			if n > 0 {
+				acc += string(buf[:n])
+				for {
+					i := strings.Index(acc, "\n")
+					if i < 0 {
+						break
+					}
+					line := strings.TrimRight(acc[:i], "\r")
+					acc = acc[i+1:]
+					if strings.HasPrefix(line, "event: ") {
+						events <- strings.TrimPrefix(line, "event: ")
+					}
+				}
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
+
+	sawHello, sawMail, released := false, false, false
+	deadline := time.After(15 * time.Second)
+	for {
+		select {
+		case ev, ok := <-events:
+			if !ok {
+				t.Fatalf("events stream closed early (hello=%v mail=%v released=%v)", sawHello, sawMail, released)
+			}
+			switch ev {
+			case "hello":
+				if sawHello {
+					continue
+				}
+				sawHello = true
+				// New mail arriving while the stream is open must push a "mail" event.
+				appendFakeMail(t, host, port, "Verification code", "Your code is 778899")
+			case "mail":
+				if sawMail {
+					continue
+				}
+				sawMail = true
+				if code, out := anon.do("POST", "/api/public/session/"+token+"/release", map[string]any{"permanent": false}, ""); code != 200 {
+					t.Fatalf("release during stream: %d %v", code, out)
+				}
+				released = true
+			case "expired":
+				if !sawHello || !sawMail {
+					t.Fatalf("expired too early (hello=%v mail=%v)", sawHello, sawMail)
+				}
+				return
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for SSE events (hello=%v mail=%v released=%v)", sawHello, sawMail, released)
+		}
+	}
+}
+
+func TestPublicNewestFive(t *testing.T) {
+	a, host, port := newApp(t)
+
+	// Push 4 more messages into INBOX so the mailbox holds 6 in total.
+	cl, err := client.DialWithDialerTLS(&net.Dialer{Timeout: 5 * time.Second},
+		net.JoinHostPort(host, fmt.Sprintf("%d", port)), &tls.Config{InsecureSkipVerify: true})
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	if err := cl.Login("username", "password"); err != nil {
+		t.Fatalf("login: %v", err)
+	}
+	for i := 1; i <= 4; i++ {
+		msg := fmt.Sprintf("From: Bulk <bulk%d@shop.test>\r\nTo: username@test.local\r\n"+
+			"Subject: Extra %d\r\nDate: Mon, 02 Jan 2026 1%d:00:00 +0000\r\n"+
+			"Message-ID: <x%d@shop.test>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nbody %d\r\n", i, i, i, i, i)
+		if err := cl.Append("INBOX", nil, time.Now(), litBytes([]byte(msg))); err != nil {
+			t.Fatalf("append %d: %v", i, err)
+		}
+	}
+	_ = cl.Logout()
+
+	a.mustOK("POST", "/auth/login", map[string]string{"username": adminUser, "password": adminPass}, "")
+	a.mustOK("POST", "/start_check", map[string]string{"combo": testEmail + ":" + testPass}, "")
+	if st := a.waitIdle(20 * time.Second); st["valid_count"].(float64) != 1 {
+		t.Fatalf("expected 1 valid, got %v", st)
+	}
+	if row := a.mustOK("GET", "/get_status", nil, "")["valid_emails"].([]any)[0].(map[string]any); int(row["message_count"].(float64)) != 6 {
+		t.Fatalf("expected inbox count 6, got %v", row["message_count"])
+	}
+
+	anonJar, _ := cookiejar.New(nil)
+	anon := &app{t: t, srv: a.srv, store: a.store, mgr: a.mgr, client: &http.Client{Jar: anonJar, Timeout: 30 * time.Second}}
+	s := anon.mustOK("POST", "/api/public/session", nil, "")
+	token := s["token"].(string)
+
+	// Default page = 5 newest messages only; total still reports the whole inbox.
+	page1 := anon.mustOK("GET", "/api/public/session/"+token+"/messages", nil, "")
+	if page1["total"].(float64) != 6 {
+		t.Fatalf("expected total 6, got %v", page1["total"])
+	}
+	msgs := page1["messages"].([]any)
+	if len(msgs) != 5 {
+		t.Fatalf("expected 5 messages, got %d", len(msgs))
+	}
+	if got := msgs[0].(map[string]any)["subject"]; got != "Extra 4" {
+		t.Fatalf("expected newest message first, got %v", got)
+	}
+	if got := msgs[4].(map[string]any)["subject"]; got != "Invoice #42 ready" {
+		t.Fatalf("expected 5th newest to be the invoice, got %v", got)
+	}
+	// limit cannot exceed 5, but offset pages further back.
+	capped := anon.mustOK("GET", "/api/public/session/"+token+"/messages?limit=50", nil, "")
+	if len(capped["messages"].([]any)) != 5 {
+		t.Fatalf("expected limit to be capped at 5, got %d", len(capped["messages"].([]any)))
+	}
+	page2 := anon.mustOK("GET", "/api/public/session/"+token+"/messages?offset=5", nil, "")
+	older := page2["messages"].([]any)
+	if len(older) != 1 {
+		t.Fatalf("expected 1 message on second page, got %d", len(older))
+	}
+	if got := older[0].(map[string]any)["subject"]; got != "A little message, just for you" {
+		t.Fatalf("expected oldest message on second page, got %v", got)
+	}
+	// Legacy slug endpoint is removed → 404.
+	if code, _ := anon.do("GET", "/api/public/mailbox/deadbeef/messages", nil, ""); code != 404 {
+		t.Fatalf("expected legacy endpoint 404, got %d", code)
+	}
+}
+
+func appendInboxMsg(t *testing.T, host string, port int, subject, body string) {
+	t.Helper()
+	cl, err := client.DialWithDialerTLS(&net.Dialer{Timeout: 5 * time.Second},
+		net.JoinHostPort(host, fmt.Sprintf("%d", port)), &tls.Config{InsecureSkipVerify: true})
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer cl.Logout()
+	if err := cl.Login("username", "password"); err != nil {
+		t.Fatalf("login: %v", err)
+	}
+	msg := fmt.Sprintf("From: Notice <no-reply@site.test>\r\nTo: username@test.local\r\n"+
+		"Subject: %s\r\nDate: %s\r\nMessage-ID: <%d@site.test>\r\n"+
+		"Content-Type: text/plain; charset=utf-8\r\n\r\n%s\r\n",
+		subject, time.Now().Format(time.RFC1123Z), time.Now().UnixNano(), body)
+	if err := cl.Append("INBOX", nil, time.Now(), litBytes([]byte(msg))); err != nil {
+		t.Fatalf("append: %v", err)
+	}
+}
+
+func TestPublicOTPAndWait(t *testing.T) {
+	a, host, port := newApp(t)
+	a.mustOK("POST", "/auth/login", map[string]string{"username": adminUser, "password": adminPass}, "")
+	a.mustOK("POST", "/start_check", map[string]string{"combo": testEmail + ":" + testPass}, "")
+	if st := a.waitIdle(20 * time.Second); st["valid_count"].(float64) != 1 {
+		t.Fatalf("expected 1 valid, got %v", st)
+	}
+	anonJar, _ := cookiejar.New(nil)
+	anon := &app{t: t, srv: a.srv, store: a.store, mgr: a.mgr, client: &http.Client{Jar: anonJar, Timeout: 60 * time.Second}}
+	s := anon.mustOK("POST", "/api/public/session", nil, "")
+	token := s["token"].(string)
+
+	// Baseline: current newest uid (the inbox already holds 2 messages).
+	base := anon.mustOK("GET", "/api/public/session/"+token+"/messages", nil, "")
+	after := 0
+	for _, raw := range base["messages"].([]any) {
+		if u := int(raw.(map[string]any)["uid"].(float64)); u > after {
+			after = u
+		}
+	}
+
+	// Nothing new yet → found:false.
+	empty := anon.mustOK("GET", fmt.Sprintf("/api/public/session/%s/otp?after=%d&q=verification", token, after), nil, "")
+	if empty["found"] != false {
+		t.Fatalf("expected no hit before any new mail, got %v", empty)
+	}
+
+	// A site sends a verification mail with a code and a link.
+	appendInboxMsg(t, host, port, "Verify your email",
+		"Your verification code is 482913. Verify at https://site.test/verify?token=abc123")
+
+	otp := anon.mustOK("GET", fmt.Sprintf("/api/public/session/%s/otp?after=%d&q=verification", token, after), nil, "")
+	if otp["found"] != true || otp["otp"] != "482913" {
+		t.Fatalf("otp extraction failed: %v", otp)
+	}
+	links := otp["links"].([]any)
+	if len(links) != 1 || links[0] != "https://site.test/verify?token=abc123" {
+		t.Fatalf("link extraction failed: %v", otp["links"])
+	}
+	hitMsg := otp["message"].(map[string]any)
+	if hitMsg["subject"] != "Verify your email" {
+		t.Fatalf("unexpected hit message: %v", hitMsg)
+	}
+	newUID := int(hitMsg["uid"].(float64))
+
+	// Keyword filter on the list endpoint sees the same mail.
+	found := anon.mustOK("GET", "/api/public/session/"+token+"/messages?q=verification", nil, "")
+	if found["total"].(float64) != 1 {
+		t.Fatalf("expected 1 keyword hit, got %v", found)
+	}
+	// and detail carries otp/links too.
+	detail := anon.mustOK("GET", fmt.Sprintf("/api/public/session/%s/message/%d", token, newUID), nil, "")
+	dmsg := detail["message"].(map[string]any)
+	if dmsg["otp"] != "482913" || len(dmsg["links"].([]any)) != 1 {
+		t.Fatalf("detail enrichment missing: %v", dmsg)
+	}
+
+	// wait: nothing new in 2s → timed_out:true.
+	wait := anon.mustOK("GET", fmt.Sprintf("/api/public/session/%s/wait?after=%d&timeout=2", token, newUID), nil, "")
+	if wait["found"] != false || wait["timed_out"] != true {
+		t.Fatalf("expected wait timeout, got %v", wait)
+	}
+
+	// wait: mail arrives 1.5s later → returns it with the fresh OTP.
+	go func() {
+		time.Sleep(1500 * time.Millisecond)
+		appendInboxMsg(t, host, port, "Login code", "554433 is your login code. Do not share it.")
+	}()
+	waited := anon.mustOK("GET", fmt.Sprintf("/api/public/session/%s/wait?after=%d&q=code&timeout=12", token, newUID), nil, "")
+	if waited["found"] != true || waited["otp"] != "554433" {
+		t.Fatalf("wait did not return the new OTP: %v", waited)
+	}
+
+	// Unknown token → 404 on both new endpoints.
+	if code, _ := anon.do("GET", "/api/public/session/nope/otp", nil, ""); code != 404 {
+		t.Fatalf("expected 404 for unknown session otp, got %d", code)
+	}
+	if code, _ := anon.do("GET", "/api/public/session/nope/wait?timeout=1", nil, ""); code != 404 {
+		t.Fatalf("expected 404 for unknown session wait, got %d", code)
+	}
+}
+
+func TestAdminAccountsExport(t *testing.T) {
+	a, _, port := newApp(t)
+	a.mustOK("POST", "/auth/login", map[string]string{"username": adminUser, "password": adminPass}, "")
+	a.mustOK("POST", "/start_check", map[string]string{"combo": testEmail + ":" + testPass}, "")
+	if st := a.waitIdle(20 * time.Second); st["valid_count"].(float64) != 1 {
+		t.Fatalf("expected 1 valid, got %v", st)
+	}
+	exp := a.mustOK("GET", "/admin/accounts/export", nil, "")
+	if exp["count"].(float64) != 1 {
+		t.Fatalf("expected 1 exported account, got %v", exp)
+	}
+	want := "username@test.local|password|127.0.0.1:" + fmt.Sprintf("%d", port)
+	if exp["text"].(string) != want {
+		t.Fatalf("export text = %q, want %q", exp["text"], want)
+	}
+	// Filters apply: no invalid accounts stored, so status=invalid → 0 lines.
+	exp = a.mustOK("GET", "/admin/accounts/export?status=invalid", nil, "")
+	if exp["count"].(float64) != 0 || exp["text"].(string) != "" {
+		t.Fatalf("expected empty export for status=invalid, got %v", exp)
+	}
+	// Search filter still returns the account.
+	exp = a.mustOK("GET", "/admin/accounts/export?q=username", nil, "")
+	if exp["count"].(float64) != 1 {
+		t.Fatalf("expected search hit, got %v", exp)
+	}
+	// Anonymous access rejected.
+	code, _ := (&app{t: t, srv: a.srv, store: a.store, mgr: a.mgr, client: &http.Client{Timeout: 10 * time.Second}}).do("GET", "/admin/accounts/export", nil, "")
+	if code != 401 {
+		t.Fatalf("expected 401 for anonymous export, got %d", code)
+	}
+}
+
+func TestAdminDeleteAccounts(t *testing.T) {
+	a, _, _ := newApp(t)
+	a.mustOK("POST", "/auth/login", map[string]string{"username": adminUser, "password": adminPass}, "")
+	a.mustOK("POST", "/start_check", map[string]string{
+		"combo": testEmail + ":" + testPass + "\n" + testEmail2 + ":" + testPass2,
+	}, "")
+	if st := a.waitIdle(20 * time.Second); st["valid_count"].(float64) != 2 {
+		t.Fatalf("expected 2 valid, got %v", st)
+	}
+
+	anonJar, _ := cookiejar.New(nil)
+	anon := &app{t: t, srv: a.srv, store: a.store, mgr: a.mgr, client: &http.Client{Jar: anonJar, Timeout: 30 * time.Second}}
+	sess := anon.mustOK("POST", "/api/public/session", nil, "")
+	claimedEmail, claimedTok := sess["email"].(string), sess["token"].(string)
+
+	accs := a.mustOK("GET", "/admin/accounts?per_page=50", nil, "")
+	if accs["total"].(float64) != 2 {
+		t.Fatalf("expected 2 accounts, got %v", accs["total"])
+	}
+	idByEmail := map[string]int{}
+	for _, raw := range accs["accounts"].([]any) {
+		m := raw.(map[string]any)
+		idByEmail[m["email"].(string)] = int(m["id"].(float64))
+	}
+
+	// Delete one account → its public session dies with it.
+	del := a.mustOK("DELETE", fmt.Sprintf("/admin/accounts/%d", idByEmail[claimedEmail]), nil, "")
+	if del["deleted"].(float64) != 1 {
+		t.Fatalf("expected 1 deleted, got %v", del)
+	}
+	if code, _ := anon.do("GET", "/api/public/session/"+claimedTok+"/messages", nil, ""); code != 404 {
+		t.Fatalf("expected 404 for session of deleted account, got %d", code)
+	}
+	if got := a.mustOK("GET", "/admin/accounts", nil, ""); got["total"].(float64) != 1 {
+		t.Fatalf("expected 1 account left, got %v", got["total"])
+	}
+	// Deleting an unknown id → 404.
+	if code, _ := a.do("DELETE", "/admin/accounts/99999", nil, ""); code != 404 {
+		t.Fatalf("expected 404 for unknown account, got %d", code)
+	}
+
+	// Filtered delete: q= matches the remaining account only.
+	remaining := testEmail
+	if claimedEmail == testEmail {
+		remaining = testEmail2
+	}
+	filtered := a.mustOK("DELETE", "/admin/accounts?q="+remaining, nil, "")
+	if filtered["deleted"].(float64) != 1 {
+		t.Fatalf("expected filtered delete of 1, got %v", filtered)
+	}
+	if got := a.mustOK("GET", "/admin/accounts/export", nil, ""); got["count"].(float64) != 0 {
+		t.Fatalf("expected empty export after deletes, got %v", got)
+	}
+
+	// Re-check to repopulate, then delete all (no filter).
+	a.mustOK("POST", "/start_check", map[string]string{
+		"combo": testEmail + ":" + testPass + "\n" + testEmail2 + ":" + testPass2,
+	}, "")
+	if st := a.waitIdle(20 * time.Second); st["valid_count"].(float64) != 2 {
+		t.Fatalf("expected 2 valid after re-check, got %v", st)
+	}
+	all := a.mustOK("DELETE", "/admin/accounts", nil, "")
+	if all["deleted"].(float64) != 2 {
+		t.Fatalf("expected delete-all of 2, got %v", all)
+	}
+	if got := a.mustOK("GET", "/admin/accounts", nil, ""); got["total"].(float64) != 0 {
+		t.Fatalf("expected 0 accounts after delete all, got %v", got["total"])
+	}
+	// Anonymous delete rejected.
+	code, _ := anon.do("DELETE", "/admin/accounts", nil, "")
+	if code != 401 {
+		t.Fatalf("expected 401 for anonymous delete, got %d", code)
+	}
+}
+
+func TestAutoPublishAndBulkPublish(t *testing.T) {
+	a, _, _ := newApp(t)
+	a.mustOK("POST", "/auth/login", map[string]string{"username": adminUser, "password": adminPass}, "")
+
+	// Auto-publish off → freshly checked valid accounts stay unpublished.
+	a.mustOK("PATCH", "/admin/settings", map[string]any{"auto_publish": false}, "")
+	a.mustOK("POST", "/start_check", map[string]string{
+		"combo": testEmail + ":" + testPass + "\n" + testEmail2 + ":" + testPass2,
+	}, "")
+	if st := a.waitIdle(20 * time.Second); st["valid_count"].(float64) != 2 {
+		t.Fatalf("expected 2 valid, got %v", st)
+	}
+	accs := a.mustOK("GET", "/admin/accounts", nil, "")
+	for _, raw := range accs["accounts"].([]any) {
+		if raw.(map[string]any)["is_public"] != false {
+			t.Fatalf("expected unpublished account, got %v", raw)
+		}
+	}
+	if pub := a.mustOK("GET", "/api/public/mailboxes", nil, ""); pub["total"].(float64) != 0 {
+		t.Fatalf("expected empty pool with auto_publish off, got %v", pub)
+	}
+
+	// Publish all (filtered: only unpublished ones).
+	upd := a.mustOK("PATCH", "/admin/accounts?public=0", map[string]any{"is_public": true}, "")
+	if upd["updated"].(float64) != 2 || upd["is_public"] != true {
+		t.Fatalf("bulk publish failed: %v", upd)
+	}
+	if pub := a.mustOK("GET", "/api/public/mailboxes", nil, ""); pub["total"].(float64) != 2 || pub["available"].(float64) != 2 {
+		t.Fatalf("expected 2 public after bulk publish, got %v", pub)
+	}
+	// Unpublish all (no filter = every account).
+	upd = a.mustOK("PATCH", "/admin/accounts", map[string]any{"is_public": false}, "")
+	if upd["updated"].(float64) != 2 {
+		t.Fatalf("bulk unpublish failed: %v", upd)
+	}
+	if pub := a.mustOK("GET", "/api/public/mailboxes", nil, ""); pub["total"].(float64) != 0 {
+		t.Fatalf("expected 0 public after bulk unpublish, got %v", pub)
+	}
+	// Missing is_public → 400.
+	if code, _ := a.do("PATCH", "/admin/accounts", map[string]any{}, ""); code != 400 {
+		t.Fatalf("expected 400 without is_public, got %d", code)
+	}
+
+	// Auto-publish back on → new valid results are public straight away.
+	a.mustOK("PATCH", "/admin/settings", map[string]any{"auto_publish": true}, "")
+	a.mustOK("DELETE", "/admin/accounts", nil, "")
+	a.mustOK("POST", "/start_check", map[string]string{"combo": testEmail + ":" + testPass}, "")
+	if st := a.waitIdle(20 * time.Second); st["valid_count"].(float64) != 1 {
+		t.Fatalf("expected 1 valid, got %v", st)
+	}
+	accs = a.mustOK("GET", "/admin/accounts", nil, "")
+	if accs["total"].(float64) != 1 || accs["accounts"].([]any)[0].(map[string]any)["is_public"] != true {
+		t.Fatalf("expected auto-published account after re-enable, got %v", accs)
+	}
+
+	// Anonymous cannot bulk publish.
+	anon := &app{t: t, srv: a.srv, store: a.store, mgr: a.mgr, client: &http.Client{Timeout: 10 * time.Second}}
+	if code, _ := anon.do("PATCH", "/admin/accounts", map[string]any{"is_public": true}, ""); code != 401 {
+		t.Fatalf("expected 401 for anonymous bulk patch, got %d", code)
+	}
+}
+
+func TestAdminPathCustom(t *testing.T) {
+	a, _, _ := newAppEnv(t, Env{DefaultDailyQuota: 1000, DBPath: "test.db", AdminPath: "/panel-secret"})
+
+	// The default path must be gone when ADMIN_PATH is custom.
+	if code, _ := a.do("GET", "/admin", nil, ""); code != 404 {
+		t.Fatalf("expected 404 for /admin with custom ADMIN_PATH, got %d", code)
+	}
+	// Custom path serves the SPA and injects the admin route for the client router.
+	resp, err := a.client.Get(a.srv.URL + "/panel-secret")
+	if err != nil {
+		t.Fatalf("GET custom admin page: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || !bytes.Contains(body, []byte(`window.__ADMIN_PATH__="/panel-secret"`)) {
+		t.Fatalf("custom admin page missing injected path (status %d)", resp.StatusCode)
+	}
+
+	// API endpoints keep living under /admin/*.
+	a.mustOK("POST", "/auth/login", map[string]string{"username": adminUser, "password": adminPass}, "")
+	a.mustOK("GET", "/admin/stats", nil, "")
+
+	// Unsafe or conflicting ADMIN_PATH values fall back to /admin.
+	for _, in := range []string{"", "/api", "/api/x", "/docs", "/static/x", "/healthz", "/a b", "/x//y", "//"} {
+		if got := normalizeAdminPath(in); got != "/admin" {
+			t.Fatalf("normalizeAdminPath(%q) = %q, want /admin", in, got)
+		}
+	}
+	if got := normalizeAdminPath("panel-9x/"); got != "/panel-9x" {
+		t.Fatalf("normalizeAdminPath(%q) = %q, want /panel-9x", "panel-9x/", got)
+	}
+}
+
+func TestLoginRateLimit(t *testing.T) {
+	a, _, _ := newApp(t)
+	for i := 0; i < 5; i++ {
+		if code, out := a.do("POST", "/auth/login", map[string]string{"username": adminUser, "password": "wrong-pass"}, ""); code != 401 {
+			t.Fatalf("attempt %d: expected 401, got %d: %v", i+1, code, out)
+		}
+	}
+	// Even the right password is refused until the window clears.
+	if code, out := a.do("POST", "/auth/login", map[string]string{"username": adminUser, "password": adminPass}, ""); code != 429 {
+		t.Fatalf("expected 429 after 5 failed attempts, got %d: %v", code, out)
+	}
+}
+
+func TestLoginCookieSecure(t *testing.T) {
+	a, _, _ := newApp(t)
+	body := `{"username":"` + adminUser + `","password":"` + adminPass + `"}`
+
+	// Over HTTPS (tunnel sets X-Forwarded-Proto) the cookie must carry Secure.
+	req, _ := http.NewRequest("POST", a.srv.URL+"/auth/login", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Forwarded-Proto", "https")
+	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatalf("https login: %v", err)
+	}
+	resp.Body.Close()
+	var got *http.Cookie
+	for _, c := range resp.Cookies() {
+		if c.Name == sessionCookie {
+			got = c
+		}
+	}
+	if got == nil || !got.Secure || !got.HttpOnly || got.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("expected Secure+HttpOnly+Lax cookie over https, got %+v", got)
+	}
+
+	// Plain HTTP (local dev) must not set Secure, otherwise the cookie never sticks.
+	req2, _ := http.NewRequest("POST", a.srv.URL+"/auth/login", strings.NewReader(body))
+	req2.Header.Set("Content-Type", "application/json")
+	resp2, err := (&http.Client{Timeout: 10 * time.Second}).Do(req2)
+	if err != nil {
+		t.Fatalf("http login: %v", err)
+	}
+	resp2.Body.Close()
+	for _, c := range resp2.Cookies() {
+		if c.Name == sessionCookie && c.Secure {
+			t.Fatalf("plain http login must not set Secure cookie")
+		}
+	}
+}
