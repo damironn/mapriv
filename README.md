@@ -185,6 +185,7 @@ The base URL is whatever host serves the app. The docs page builds every URL fro
 | Method | Path | Description |
 | --- | --- | --- |
 | `GET` | `/api/public/stats` | Aggregate stats: pool size, total claims, checks run, jobs, uptime. |
+| `GET` | `/api/public/events` | Server-Sent Events stream: pushes the stats payload whenever the pool changes (drives the live counters on `/` and `/status`). |
 | `GET` | `/api/public/mailboxes` | Pool counts only (`total`, `available`, `in_use`). Never lists addresses. |
 | `POST` | `/api/public/session` | Claim a free mailbox. `429` when rate limited, `503` when the pool is empty. |
 | `GET` | `/api/public/session/{token}` | Session info and sliding renewal. |
@@ -221,6 +222,7 @@ Notes:
 - One mailbox is tied to one active session; other callers get a different address.
 - The session TTL slides on every call (`public_session_minutes`, default 15).
 - Errors use `{"success":false,"error":"..."}` with HTTP `400`, `404`, `429`, `502` or `503`.
+- SSE endpoints push updates (`stats` for pool counters, `hello`/`mail`/`expired` for a mailbox session). When a proxy buffers `text/event-stream`, the web UI falls back to polling (2s for counters, 10s for the inbox) and the **Live** badge only shows while frames actually arrive.
 
 The full reference (parameters, response bodies, field descriptions, Try it) lives at `/docs`.
 

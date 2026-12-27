@@ -315,22 +315,99 @@ func (s *Server) handlePublicSessionRelease(w http.ResponseWriter, r *http.Reque
 	ok(w, map[string]any{"released": true, "permanent": req.Permanent, "available": avail})
 }
 
-// GET /api/public/stats — aggregate numbers for the landing page and /status.
-func (s *Server) handlePublicStats(w http.ResponseWriter, r *http.Request) {
+// publicStatsData collects the aggregate numbers used by /api/public/stats,
+// /api/public/events and the /status page.
+func (s *Server) publicStatsData() (map[string]any, error) {
 	total, avail, inUse, err := s.st.PublicPoolStats()
 	if err != nil {
-		fail(w, 500, err.Error())
-		return
+		return nil, err
 	}
 	claimed, _ := s.st.PublicClaimCount()
 	_, _, jobsTotal, validTotal, invalidTotal, _ := s.st.JobStats()
-	ok(w, map[string]any{
+	return map[string]any{
 		"pool":     map[string]any{"total": total, "available": avail, "in_use": inUse},
 		"claimed":  claimed,
 		"jobs":     jobsTotal,
 		"checks":   map[string]any{"valid": validTotal, "invalid": invalidTotal, "total": validTotal + invalidTotal},
 		"uptime_s": int(time.Since(s.startedAt).Seconds()),
-	})
+	}, nil
+}
+
+// GET /api/public/stats — aggregate numbers for the landing page and /status.
+func (s *Server) handlePublicStats(w http.ResponseWriter, r *http.Request) {
+	d, err := s.publicStatsData()
+	if err != nil {
+		fail(w, 500, err.Error())
+		return
+	}
+	ok(w, d)
+}
+
+// GET /api/public/events — public Server-Sent Events stream. Pushes "stats"
+// whenever the pool changes (claim, release, expiry, new valid accounts), so
+// counters like "Available now" update without polling.
+func (s *Server) handlePublicEvents(w http.ResponseWriter, r *http.Request) {
+	flusher, canFlush := w.(http.Flusher)
+	if !canFlush {
+		fail(w, 500, "Streaming unsupported")
+		return
+	}
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+
+	h := w.Header()
+	h.Set("Content-Type", "text/event-stream")
+	h.Set("Cache-Control", "no-store")
+	h.Set("Connection", "keep-alive")
+	h.Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	lastKey := ""
+	push := func() bool {
+		d, err := s.publicStatsData()
+		if err != nil {
+			return true // keep the stream alive on a transient db hiccup
+		}
+		pool, _ := d["pool"].(map[string]any)
+		checks, _ := d["checks"].(map[string]any)
+		key := fmt.Sprintf("%v|%v|%v|%v|%v|%v",
+			pool["total"], pool["available"], pool["in_use"], d["claimed"], d["jobs"], checks["total"])
+		if key == lastKey {
+			return true
+		}
+		lastKey = key
+		b, err := json.Marshal(d)
+		if err != nil {
+			return true
+		}
+		if _, err := fmt.Fprintf(w, "event: stats\ndata: %s\n\n", b); err != nil {
+			return false
+		}
+		flusher.Flush()
+		return true
+	}
+	if !push() {
+		return
+	}
+
+	tick := time.NewTicker(2 * time.Second)
+	defer tick.Stop()
+	beat := time.NewTicker(15 * time.Second)
+	defer beat.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-beat.C:
+			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
+				return
+			}
+			flusher.Flush()
+		case <-tick.C:
+			if !push() {
+				return
+			}
+		}
+	}
 }
 
 // inboxFingerprint is a cheap "has anything changed" probe: total + newest UID.

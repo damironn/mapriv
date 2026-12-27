@@ -2,7 +2,7 @@
   "openapi": "3.0.3",
   "info": {
     "title": "Mapriv Free Mail API",
-    "version": "1.2.0",
+    "version": "1.3.0",
     "description": "Klaim mailbox publik hasil checker (lease eksklusif per sesi), baca pesan, tunggu email masuk (long-poll), dan ambil OTP / link verifikasi. Semua data mailbox berasal dari akun valid yang otomatis dipublikasikan."
   },
   "servers": [
@@ -474,6 +474,27 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/public/events": {
+      "get": {
+        "tags": [
+          "Pool"
+        ],
+        "summary": "Server-Sent Events: statistik pool live",
+        "description": "Stream text/event-stream. Event stats = payload yang sama dengan /api/public/stats, dikirim saat pool berubah (klaim, release, expiry, akun valid baru). Polling 2 detik, heartbeat 15 detik.",
+        "responses": {
+          "200": {
+            "description": "Stream SSE",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
                 }
               }
             }

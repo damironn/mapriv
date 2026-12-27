@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Topbar } from '../components/ui';
 import { api } from '../lib/api';
 import type { PublicStats } from '../lib/types';
@@ -28,6 +28,21 @@ export default function StatusPage() {
   const [stats, setStats] = useState<PublicStats | null>(null);
   const [health, setHealth] = useState<Health | null>(null);
   const [updatedAt, setUpdatedAt] = useState<Date | null>(null);
+  const lastPushRef = useRef(0);
+
+  useEffect(() => {
+    const es = new EventSource('/api/public/events');
+    es.addEventListener('stats', (ev) => {
+      try {
+        setStats(JSON.parse((ev as MessageEvent).data) as PublicStats);
+        setUpdatedAt(new Date());
+        lastPushRef.current = Date.now();
+      } catch {
+        /* ignore malformed frame */
+      }
+    });
+    return () => es.close();
+  }, []);
 
   useEffect(() => {
     let stop = false;
@@ -47,7 +62,11 @@ export default function StatusPage() {
       if (!stop) setUpdatedAt(new Date());
     };
     void load();
-    const t = window.setInterval(load, 15000);
+    // Fallback polling only when the SSE stats push has been silent (buffering proxies).
+    const t = window.setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
+      if (Date.now() - lastPushRef.current > 5_000) void load();
+    }, 3_000);
     return () => {
       stop = true;
       window.clearInterval(t);

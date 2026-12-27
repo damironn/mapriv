@@ -260,6 +260,13 @@ export default function DocsPage() {
   "uptime_s": 3725
 }`}
             />
+            <Endpoint
+              method="GET"
+              path="/api/public/events"
+              desc="Server-Sent Events stream for the public counters. Pushes a stats event whenever the pool changes (claim, release, expiry, new valid accounts)."
+              note="Streaming endpoint (EventSource or curl -N). Not testable from this button."
+              tryit={false}
+            />
           </section>
 
           <section id="session" className="mt-9 scroll-mt-20">

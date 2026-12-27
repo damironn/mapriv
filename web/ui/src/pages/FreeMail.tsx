@@ -33,6 +33,8 @@ export default function FreeMail() {
   const searchRef = useRef('');
   const loadingRef = useRef(false);
   const booted = useRef(false);
+  const lastLiveRef = useRef(0);
+  const lastStatsRef = useRef(0);
 
   useEffect(() => {
     activeMsgRef.current = activeMsg;
@@ -178,7 +180,10 @@ export default function FreeMail() {
       setNow(Date.now());
       setNextRefresh((v) => {
         if (v <= 1) {
-          if (!live && sessionRef.current && !activeMsgRef.current && document.visibilityState === 'visible') {
+          // Poll as a safety net when the SSE stream has not delivered anything
+          // recently (some proxies buffer text/event-stream).
+          const stale = Date.now() - lastLiveRef.current > 10_000;
+          if (stale && sessionRef.current && !activeMsgRef.current && document.visibilityState === 'visible') {
             void loadMessages(true);
           }
           return REFRESH_SEC;
@@ -201,7 +206,12 @@ export default function FreeMail() {
 
   useEffect(() => {
     void fetchStats();
-    const t = window.setInterval(() => void fetchStats(), 20000);
+    // 2s tick; it only hits the API when the SSE push has been silent for 5s
+    // (proxies that buffer event streams would otherwise freeze the counters).
+    const t = window.setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
+      if (Date.now() - lastStatsRef.current > 5_000) void fetchStats();
+    }, 2_000);
     return () => window.clearInterval(t);
   }, [fetchStats]);
 
@@ -209,6 +219,20 @@ export default function FreeMail() {
   useEffect(() => {
     if (session?.token) void fetchStats();
   }, [session?.token, fetchStats]);
+
+  // Live pool counters: the server pushes a stats event whenever the pool changes.
+  useEffect(() => {
+    const es = new EventSource('/api/public/events');
+    es.addEventListener('stats', (ev) => {
+      try {
+        setStats(JSON.parse((ev as MessageEvent).data) as PublicStats);
+        lastStatsRef.current = Date.now();
+      } catch {
+        /* ignore malformed frame */
+      }
+    });
+    return () => es.close();
+  }, []);
 
   // Live inbox: Server-Sent Events push new mail instead of waiting for the next poll.
   useEffect(() => {
@@ -225,11 +249,11 @@ export default function FreeMail() {
       }
     };
     const es = new EventSource(`/api/public/session/${tok}/events`);
-    es.onopen = () => setLive(true);
     es.addEventListener('hello', (ev) => {
       try {
         const d = JSON.parse((ev as MessageEvent).data) as { expires_at?: string; total?: number };
         setLive(true);
+        lastLiveRef.current = Date.now();
         applyMeta(d);
         if (typeof d.total === 'number') setTotal(d.total);
       } catch {
@@ -237,6 +261,8 @@ export default function FreeMail() {
       }
     });
     es.addEventListener('mail', (ev) => {
+      setLive(true);
+      lastLiveRef.current = Date.now();
       try {
         const d = JSON.parse((ev as MessageEvent).data) as { expires_at?: string; total?: number };
         applyMeta(d);
@@ -261,6 +287,11 @@ export default function FreeMail() {
       setLive(false);
     };
   }, [session?.token, loadMessages, claimNew, toast]);
+
+  // Reset the live markers whenever the mailbox changes.
+  useEffect(() => {
+    lastLiveRef.current = Date.now();
+  }, [session?.token]);
 
   const openMessage = async (uid: number) => {
     const s = sessionRef.current;

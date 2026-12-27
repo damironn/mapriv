@@ -648,7 +648,7 @@ func TestOpenAPISpec(t *testing.T) {
 		"/api/public/session/{token}", "/api/public/session/{token}/messages",
 		"/api/public/session/{token}/message/{uid}", "/api/public/session/{token}/otp",
 		"/api/public/session/{token}/wait", "/api/public/session/{token}/release",
-		"/api/public/stats", "/api/public/session/{token}/events",
+		"/api/public/stats", "/api/public/events", "/api/public/session/{token}/events",
 	} {
 		if _, ok := spec.Paths[p]; !ok {
 			t.Fatalf("openapi missing path %s", p)
@@ -1434,5 +1434,88 @@ func TestConcurrentClaimsAreExclusive(t *testing.T) {
 	pool := st["pool"].(map[string]any)
 	if pool["total"].(float64) != poolSize || pool["available"].(float64) != 0 || pool["in_use"].(float64) != poolSize {
 		t.Fatalf("expected %d total / 0 available / %d in use, got %v", poolSize, poolSize, pool)
+	}
+}
+
+func TestPublicEventsStream(t *testing.T) {
+	a, host, port := newApp(t)
+	acc := &store.Account{Email: "evt@test.local", Password: testPass,
+		Server: fmt.Sprintf("%s:%d", host, port), Host: host, Port: port, Status: "valid", IsPublic: true}
+	if _, err := a.store.UpsertAccount(acc); err != nil {
+		t.Fatalf("seed public account: %v", err)
+	}
+
+	cl := &http.Client{Timeout: 15 * time.Second}
+	resp, err := cl.Get(a.srv.URL + "/api/public/events")
+	if err != nil {
+		t.Fatalf("open public events: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("bad events response: %d %q", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+	frames := make(chan map[string]any, 16)
+	go func() {
+		defer close(frames)
+		buf := make([]byte, 2048)
+		var acc string
+		for {
+			n, rerr := resp.Body.Read(buf)
+			if n > 0 {
+				acc += string(buf[:n])
+				for {
+					i := strings.Index(acc, "\n")
+					if i < 0 {
+						break
+					}
+					line := strings.TrimRight(acc[:i], "\r")
+					acc = acc[i+1:]
+					if strings.HasPrefix(line, "data: ") {
+						var d map[string]any
+						if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &d) == nil {
+							frames <- d
+						}
+					}
+				}
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
+
+	// First frame: the freshly seeded mailbox is available.
+	select {
+	case d, ok := <-frames:
+		if !ok {
+			t.Fatalf("stats stream closed before first frame")
+		}
+		pool := d["pool"].(map[string]any)
+		if pool["available"].(float64) != 1 {
+			t.Fatalf("expected available=1 in first frame, got %v", pool)
+		}
+	case <-time.After(6 * time.Second):
+		t.Fatalf("no stats frame on connect")
+	}
+
+	// Another caller claims the mailbox: a stats frame must arrive with available=0.
+	jar, _ := cookiejar.New(nil)
+	anon := &app{t: t, srv: a.srv, store: a.store, mgr: a.mgr, client: &http.Client{Jar: jar, Timeout: 30 * time.Second}}
+	anon.mustOK("POST", "/api/public/session", nil, "")
+
+	deadline := time.After(8 * time.Second)
+	for {
+		select {
+		case d, ok := <-frames:
+			if !ok {
+				t.Fatalf("stats stream closed before claim update")
+			}
+			pool := d["pool"].(map[string]any)
+			if pool["available"].(float64) == 0 && pool["in_use"].(float64) == 1 {
+				return
+			}
+		case <-deadline:
+			t.Fatalf("no stats frame after claim")
+		}
 	}
 }

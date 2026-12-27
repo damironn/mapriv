@@ -197,6 +197,7 @@ func (s *Server) routes() {
 	// Public free-mail (no login): session API + read-only legacy slug endpoints
 	m.HandleFunc("GET /api/public/mailboxes", s.handlePublicMailboxes)
 	m.HandleFunc("GET /api/public/stats", s.handlePublicStats)
+	m.HandleFunc("GET /api/public/events", s.handlePublicEvents)
 	m.HandleFunc("POST /api/public/session", s.handlePublicSessionCreate)
 	m.HandleFunc("GET /api/public/session/{token}", s.handlePublicSessionInfo)
 	m.HandleFunc("POST /api/public/session/{token}/release", s.handlePublicSessionRelease)
