@@ -859,3 +859,42 @@ func (s *Store) ClearIMAPCache() error {
 	_, err := s.db.Exec(`DELETE FROM imap_cache`)
 	return err
 }
+
+// DedupeAccounts removes duplicate account rows that only differ by email case
+// or surrounding whitespace. For each normalized email the best row is kept
+// (valid first, then published, then most messages, then newest) and any lease
+// pointing at a removed duplicate is dropped.
+func (s *Store) DedupeAccounts() (int64, error) {
+	res, err := s.db.Exec(`
+		DELETE FROM accounts WHERE id NOT IN (
+			SELECT id FROM (
+				SELECT id, ROW_NUMBER() OVER (
+					PARTITION BY lower(trim(email))
+					ORDER BY (status='valid') DESC, is_public DESC, message_count DESC, id DESC
+				) AS rn
+				FROM accounts
+			) WHERE rn = 1
+		)`)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	if n > 0 {
+		_, _ = s.db.Exec(`DELETE FROM mail_sessions WHERE account_id NOT IN (SELECT id FROM accounts)`)
+	}
+	return n, nil
+}
+
+// PruneOldJobs keeps only the newest `keep` check jobs (0 = 200) so the job
+// history does not grow without bound.
+func (s *Store) PruneOldJobs(keep int) (int64, error) {
+	if keep <= 0 {
+		keep = 200
+	}
+	res, err := s.db.Exec(`DELETE FROM check_jobs WHERE id NOT IN (
+		SELECT id FROM check_jobs ORDER BY id DESC LIMIT ?)`, keep)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}

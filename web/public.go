@@ -17,9 +17,9 @@ import (
 const publicPageLimit = 5
 
 func (s *Server) publicTTL() time.Duration {
-	mins := s.st.GetSettingInt("public_session_minutes", 15)
+	mins := s.st.GetSettingInt("public_session_minutes", 10)
 	if mins < 1 {
-		mins = 15
+		mins = 10
 	}
 	return time.Duration(mins) * time.Minute
 }

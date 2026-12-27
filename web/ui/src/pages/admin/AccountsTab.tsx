@@ -86,13 +86,28 @@ export default function AccountsTab({ onOpenInbox }: { onOpenInbox: (email: stri
     }
   };
 
+  const dedupe = async () => {
+    try {
+      const d = await api<{ deleted: number }>('/admin/accounts/dedupe', { method: 'POST', body: {} });
+      toast(d.deleted > 0 ? `${d.deleted} duplicate accounts removed` : 'No duplicates found', d.deleted > 0 ? 'ok' : '');
+      if (d.deleted > 0) void load(page, filters);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Dedupe failed', 'err');
+    }
+  };
+
   const publishAll = async () => {
     try {
-      const d = await api<{ updated: number }>('/admin/accounts' + filterParams, {
+      const d = await api<{ updated: number; deduped?: number }>('/admin/accounts' + filterParams, {
         method: 'PATCH',
         body: { is_public: true },
       });
-      toast(`${d.updated} accounts published to free mail`, 'ok');
+      toast(
+        d.deduped
+          ? `${d.updated} accounts published, ${d.deduped} duplicates removed`
+          : `${d.updated} accounts published to free mail`,
+        'ok',
+      );
       void load(page, filters);
     } catch (err) {
       toast(err instanceof Error ? err.message : 'Publish failed', 'err');
@@ -154,6 +169,9 @@ export default function AccountsTab({ onOpenInbox }: { onOpenInbox: (email: stri
         </button>
         <button type="button" className={btn('green', 'sm')} onClick={publishAll} title="Publish all accounts matching the filter">
           <Send size={13} /> Publish all
+        </button>
+        <button type="button" className={btn('ghost', 'sm')} onClick={dedupe} title="Remove duplicate accounts (same email, ignoring case and spaces)">
+          Remove duplicates
         </button>
         <button type="button" className={btn('danger', 'sm')} onClick={deleteAll} title="Delete all accounts matching the filter">
           <Trash2 size={13} /> Delete all

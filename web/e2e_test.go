@@ -1519,3 +1519,47 @@ func TestPublicEventsStream(t *testing.T) {
 		}
 	}
 }
+
+func TestDedupeAndTenMinuteTTL(t *testing.T) {
+	a, host, port := newApp(t)
+	seed := func(email string, public bool, msgs int) {
+		acc := &store.Account{
+			Email: email, Password: testPass, Server: fmt.Sprintf("%s:%d", host, port),
+			Host: host, Port: port, Status: "valid", IsPublic: public, MessageCount: msgs,
+		}
+		if _, err := a.store.UpsertAccount(acc); err != nil {
+			t.Fatalf("seed %q: %v", email, err)
+		}
+	}
+	// Same address with different case and whitespace.
+	seed("dup@test.local", true, 3)
+	seed("DUP@test.local", true, 1)
+	seed(" dup@test.local", true, 2)
+
+	a.mustOK("POST", "/auth/login", map[string]string{"username": adminUser, "password": adminPass}, "")
+	res := a.mustOK("POST", "/admin/accounts/dedupe", map[string]any{}, "")
+	if res["deleted"].(float64) != 2 {
+		t.Fatalf("expected 2 duplicates removed, got %v", res)
+	}
+	list := a.mustOK("GET", "/admin/accounts?q=dup&per_page=10", nil, "")
+	if list["total"].(float64) != 1 {
+		t.Fatalf("expected 1 account left after dedupe, got %v", list)
+	}
+
+	// Bulk publish reports the duplicates it cleaned up first.
+	seed("dup2@test.local", false, 1)
+	seed("DUP2@test.local", false, 2)
+	pub := a.mustOK("PATCH", "/admin/accounts?q=dup2", map[string]any{"is_public": true}, "")
+	if pub["deduped"].(float64) != 1 {
+		t.Fatalf("expected bulk publish to report 1 removed duplicate, got %v", pub)
+	}
+
+	// Fresh installs default to a 10 minute public lease.
+	anonJar, _ := cookiejar.New(nil)
+	anon := &app{t: t, srv: a.srv, store: a.store, mgr: a.mgr, client: &http.Client{Jar: anonJar, Timeout: 30 * time.Second}}
+	s1 := anon.mustOK("POST", "/api/public/session", nil, "")
+	exp := s1["expires_in"].(float64)
+	if exp < 550 || exp > 600 {
+		t.Fatalf("expected a 10 minute lease (<=600s left), got %v", exp)
+	}
+}

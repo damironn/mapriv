@@ -234,7 +234,7 @@ export default function DocsPage() {
               <li>One mailbox is tied to a single active session, so other callers get a different address.</li>
               <li>
                 TTL sliding <code className="font-mono text-[12px] bg-white/5 px-1.5 py-0.5 rounded text-ink">public_session_minutes</code>{' '}
-                (default 15): every call extends the lease. An expired token returns 404.
+                (default 10): every call extends the lease. An expired token returns 404.
               </li>
             </ul>
           </section>

@@ -29,8 +29,16 @@ func (s *Store) expireLeases(nowT time.Time) error {
 	return err
 }
 
-// CleanupMailSessions is the periodic hook called by the server ticker.
-func (s *Store) CleanupMailSessions() error { return s.expireLeases(time.Now().UTC()) }
+// CleanupMailSessions is the periodic hook called by the server ticker: it
+// releases expired leases, deletes expired session rows and drops sessions whose
+// account no longer exists.
+func (s *Store) CleanupMailSessions() error {
+	if err := s.expireLeases(time.Now().UTC()); err != nil {
+		return err
+	}
+	_, err := s.db.Exec(`DELETE FROM mail_sessions WHERE account_id NOT IN (SELECT id FROM accounts)`)
+	return err
+}
 
 // ClaimAccount leases one random public mailbox that is not currently in use.
 // Returns (nil, nil, nil) when the pool is empty.

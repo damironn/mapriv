@@ -268,7 +268,7 @@ func (s *Server) settingItems() []map[string]any {
 		"mailbox_session_minutes": 30,
 		"allow_self_register":     true,
 		"auto_publish":            true,
-		"public_session_minutes":  15,
+		"public_session_minutes":  10,
 		"public_claim_per_minute": 30,
 	}
 	items := make([]map[string]any, 0, len(order))
@@ -418,12 +418,29 @@ func (s *Server) handleBulkPatchAccounts(w http.ResponseWriter, r *http.Request)
 	status := r.URL.Query().Get("status")
 	public := r.URL.Query().Get("public")
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	// Publishing also cleans duplicates so the public pool never lists the same
+	// address twice.
+	var deduped int64
+	if *req.IsPublic {
+		deduped, _ = s.st.DedupeAccounts()
+	}
 	n, err := s.st.SetAccountsPublic(status, public, q, *req.IsPublic)
 	if err != nil {
 		fail(w, 500, err.Error())
 		return
 	}
-	ok(w, map[string]any{"updated": n, "is_public": *req.IsPublic})
+	ok(w, map[string]any{"updated": n, "is_public": *req.IsPublic, "deduped": deduped})
+}
+
+// POST /admin/accounts/dedupe — remove duplicate account rows (same email
+// ignoring case/whitespace), keeping the best row per email.
+func (s *Server) handleDedupeAccounts(w http.ResponseWriter, r *http.Request) {
+	n, err := s.st.DedupeAccounts()
+	if err != nil {
+		fail(w, 500, err.Error())
+		return
+	}
+	ok(w, map[string]any{"deleted": n})
 }
 
 // DELETE /admin/accounts/{id} — hapus satu akun (dan sesi publiknya).

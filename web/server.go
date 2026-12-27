@@ -180,6 +180,7 @@ func (s *Server) routes() {
 	m.HandleFunc("PATCH /admin/settings", s.adminOnly(s.handleUpdateSettings))
 	m.HandleFunc("GET /admin/accounts", s.adminOnly(s.handleListAccounts))
 	m.HandleFunc("GET /admin/accounts/export", s.adminOnly(s.handleExportAccounts))
+	m.HandleFunc("POST /admin/accounts/dedupe", s.adminOnly(s.handleDedupeAccounts))
 	m.HandleFunc("PATCH /admin/accounts", s.adminOnly(s.handleBulkPatchAccounts))
 	m.HandleFunc("DELETE /admin/accounts", s.adminOnly(s.handleDeleteAllAccounts))
 	m.HandleFunc("DELETE /admin/accounts/{id}", s.adminOnly(s.handleDeleteAccount))

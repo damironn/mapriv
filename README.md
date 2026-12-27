@@ -36,7 +36,7 @@ It checks IMAP `email:password` combos, stores the valid mailboxes in SQLite, pu
 
 **Free mail**
 - Exclusive mailbox lease per session: one mailbox cannot be handed to two callers at once.
-- Sliding TTL (`public_session_minutes`, default 15): active sessions keep extending.
+- Sliding TTL (`public_session_minutes`, default 10): active sessions keep extending.
 - Live inbox over Server-Sent Events (`hello`, `mail`, `expired`) with a 10 second polling fallback.
 - Newest 5 messages per page, keyword search, full message reader with sanitized HTML.
 - OTP / code / link extraction on every message (`otp`, `codes`, `links`).
@@ -50,7 +50,7 @@ It checks IMAP `email:password` combos, stores the valid mailboxes in SQLite, pu
 - `auto_publish`: valid accounts go straight into the public pool (can be turned off).
 
 **Admin panel**
-- Accounts: filter/search, pagination, publish toggle per row, **Publish all**, **Copy all** (`email|password|host:port`), **Delete all**, export, single delete.
+- Accounts: filter/search, pagination, publish toggle per row, **Publish all**, **Remove duplicates**, **Copy all** (`email|password|host:port`), **Delete all**, export, single delete. Publishing (`Publish all`) also removes duplicates first; the background ticker dedupes every 5 minutes.
 - Filter: paste a combo list, remove duplicates (by email / email+password / exact line), drop invalid lines, strip extra tokens (captcha, tags, spaces), then **Copy all** as clean `email:password`. Runs entirely in the browser, nothing is stored.
 - Mailbox viewer: login over IMAP, folders, search, read message, move to Trash / delete.
 - Users: create/edit/delete, role, quota, suspend, unlimited, quota reset.
@@ -220,7 +220,7 @@ Notes:
 
 - There is no API key: the session token returned by `POST /api/public/session` is the capability.
 - One mailbox is tied to one active session; other callers get a different address.
-- The session TTL slides on every call (`public_session_minutes`, default 15).
+- The session TTL slides on every call (`public_session_minutes`, default 10).
 - Errors use `{"success":false,"error":"..."}` with HTTP `400`, `404`, `429`, `502` or `503`.
 - SSE endpoints push updates (`stats` for pool counters, `hello`/`mail`/`expired` for a mailbox session). When a proxy buffers `text/event-stream`, the web UI falls back to polling (2s for counters, 10s for the inbox) and the **Live** badge only shows while frames actually arrive.
 
@@ -257,7 +257,7 @@ Editable in admin → **Settings** (stored in the `settings` table):
 | `mailbox_session_minutes` | int | `30` | `5..1440` | Idle minutes before admin mailbox viewer sessions expire. |
 | `allow_self_register` | bool | `true` | n/a | Allow sign-ups from the login page. |
 | `auto_publish` | bool | `true` | n/a | Publish valid results to the free mail pool automatically. |
-| `public_session_minutes` | int | `15` | `1..1440` | Public mailbox lease TTL (sliding). |
+| `public_session_minutes` | int | `10` | `1..1440` | Public mailbox lease TTL (sliding). |
 | `public_claim_per_minute` | int | `30` | `0..10000` | Claims allowed per IP per minute (`0` = unlimited). |
 
 ---
@@ -371,7 +371,7 @@ sqlite3 data/mapriv.db ".backup 'backups/mapriv-$(date +%F).db'"
 - **Public API exposure**: the public pool only returns counts, never addresses or slugs. Mailboxes are readable only through a session token.
 - **Admin-only**: all checker endpoints, accounts (which include passwords), users, settings and the mailbox viewer.
 - **SQLite indexes**: `accounts(is_public,status,retired)`, `accounts(last_checked_at)`, `check_jobs(started_at)`, `mail_sessions(expires_at)`, `sessions(expires_at)`.
-- **Housekeeping**: an internal ticker expires stale mail sessions every minute and login sessions periodically.
+- **Housekeeping**: a background ticker runs every minute: releases expired leases and deletes expired or orphaned mail session rows, deduplicates accounts every 5 minutes, clears expired login sessions every 30 minutes and keeps only the newest 200 checker jobs.
 
 ---
 

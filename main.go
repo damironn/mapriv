@@ -133,8 +133,14 @@ func main() {
 		for range t.C {
 			_ = st.CleanupMailSessions()
 			tick++
+			if tick%5 == 0 {
+				_, _ = st.DedupeAccounts()
+			}
 			if tick%30 == 0 {
 				_ = st.CleanupSessions()
+			}
+			if tick%60 == 0 {
+				_, _ = st.PruneOldJobs(200)
 			}
 		}
 	}()
