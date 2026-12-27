@@ -190,23 +190,25 @@ export default function FreeMail() {
   }, [loadMessages, live]);
 
   // Shared pool numbers (refresh every 20s so the page feels alive).
-  useEffect(() => {
-    let stop = false;
-    const fetchStats = async () => {
-      try {
-        const d = await api<PublicStats>('/api/public/stats');
-        if (!stop) setStats(d);
-      } catch {
-        /* ignore transient errors */
-      }
-    };
-    void fetchStats();
-    const t = window.setInterval(fetchStats, 20000);
-    return () => {
-      stop = true;
-      window.clearInterval(t);
-    };
+  const fetchStats = useCallback(async () => {
+    try {
+      const d = await api<PublicStats>('/api/public/stats');
+      setStats(d);
+    } catch {
+      /* ignore transient errors */
+    }
   }, []);
+
+  useEffect(() => {
+    void fetchStats();
+    const t = window.setInterval(() => void fetchStats(), 20000);
+    return () => window.clearInterval(t);
+  }, [fetchStats]);
+
+  // A new lease changes the free count: refresh the strip immediately.
+  useEffect(() => {
+    if (session?.token) void fetchStats();
+  }, [session?.token, fetchStats]);
 
   // Live inbox: Server-Sent Events push new mail instead of waiting for the next poll.
   useEffect(() => {

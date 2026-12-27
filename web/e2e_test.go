@@ -20,6 +20,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1354,5 +1355,84 @@ func TestLoginCookieSecure(t *testing.T) {
 		if c.Name == sessionCookie && c.Secure {
 			t.Fatalf("plain http login must not set Secure cookie")
 		}
+	}
+}
+
+func TestConcurrentClaimsAreExclusive(t *testing.T) {
+	a, host, port := newApp(t)
+
+	// Seed 8 public valid mailboxes directly (checker not needed for claim logic).
+	const poolSize = 8
+	for i := 0; i < poolSize; i++ {
+		acc := &store.Account{
+			Email: fmt.Sprintf("seed%d@test.local", i), Password: testPass,
+			Server: fmt.Sprintf("%s:%d", host, port), Host: host, Port: port,
+			Status: "valid", IsPublic: true,
+		}
+		if _, err := a.store.UpsertAccount(acc); err != nil {
+			t.Fatalf("seed account %d: %v", i, err)
+		}
+	}
+
+	// 20 callers race for 8 mailboxes: every mailbox must go to exactly one caller.
+	const callers = 20
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	codes := map[int]int{}
+	emails := map[string]int{}
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			jar, _ := cookiejar.New(nil)
+			cl := &http.Client{Jar: jar, Timeout: 30 * time.Second}
+			req, _ := http.NewRequest("POST", a.srv.URL+"/api/public/session", strings.NewReader("{}"))
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := cl.Do(req)
+			if err != nil {
+				mu.Lock()
+				codes[-1]++
+				mu.Unlock()
+				return
+			}
+			defer resp.Body.Close()
+			raw, _ := io.ReadAll(resp.Body)
+			var out struct {
+				Email string `json:"email"`
+				Error string `json:"error"`
+			}
+			_ = json.Unmarshal(raw, &out)
+			mu.Lock()
+			codes[resp.StatusCode]++
+			if resp.StatusCode == 200 && out.Email != "" {
+				emails[out.Email]++
+			}
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+
+	if codes[-1] != 0 {
+		t.Fatalf("transport errors during concurrent claims: %v", codes)
+	}
+	if codes[200] != poolSize || codes[503] != callers-poolSize {
+		t.Fatalf("expected %d claims and %d pool-empty, got %v", poolSize, callers-poolSize, codes)
+	}
+	if len(emails) != poolSize {
+		t.Fatalf("expected %d distinct emails, got %d: %v", poolSize, len(emails), emails)
+	}
+	for e, n := range emails {
+		if n != 1 {
+			t.Fatalf("mailbox %s handed out %d times", e, n)
+		}
+	}
+
+	// Pool stats must show every mailbox leased.
+	anonJar, _ := cookiejar.New(nil)
+	anon := &app{t: t, srv: a.srv, store: a.store, mgr: a.mgr, client: &http.Client{Jar: anonJar, Timeout: 30 * time.Second}}
+	st := anon.mustOK("GET", "/api/public/stats", nil, "")
+	pool := st["pool"].(map[string]any)
+	if pool["total"].(float64) != poolSize || pool["available"].(float64) != 0 || pool["in_use"].(float64) != poolSize {
+		t.Fatalf("expected %d total / 0 available / %d in use, got %v", poolSize, poolSize, pool)
 	}
 }
