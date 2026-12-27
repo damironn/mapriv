@@ -200,7 +200,14 @@ export default function AccountsTab({ onOpenInbox }: { onOpenInbox: (email: stri
                       </span>
                     )}
                     {a.in_use && (
-                      <span className="ml-1.5 inline-flex px-2 py-0.5 rounded-full border border-warn/30 bg-warn/10 text-warn text-[11px] font-bold uppercase">
+                      <span
+                        className="ml-1.5 inline-flex px-2 py-0.5 rounded-full border border-warn/30 bg-warn/10 text-warn text-[11px] font-bold uppercase"
+                        title={
+                          a.lease_expires_at
+                            ? `Leased until ${fmtDate(a.lease_expires_at)}`
+                            : 'Currently leased by a public session'
+                        }
+                      >
                         in use
                       </span>
                     )}
