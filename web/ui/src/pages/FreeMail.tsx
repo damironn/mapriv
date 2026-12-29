@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Copy, Inbox, Mail, RefreshCw, Shuffle } from 'lucide-react';
+import { Copy, Inbox, Link2, Mail, RefreshCw, Shuffle, Trash2 } from 'lucide-react';
+import { useNavigate, useParams } from 'react-router-dom';
 import EmailReader from '../components/EmailReader';
 import { Empty, Topbar, useToast } from '../components/ui';
 import { api, ApiError } from '../lib/api';
@@ -12,6 +13,8 @@ const REFRESH_SEC = 10;
 
 export default function FreeMail() {
   const { toast } = useToast();
+  const { token: urlToken } = useParams<{ token: string }>();
+  const navigate = useNavigate();
   useEffect(() => {
     document.title = 'Mapriv · Free Mail';
   }, []);
@@ -52,7 +55,9 @@ export default function FreeMail() {
     } catch {
       /* private mode */
     }
-  }, []);
+    // The access URL is the canonical handle for this mailbox: /m/<token>.
+    if (window.location.pathname !== `/m/${s.token}`) navigate(`/m/${s.token}`, { replace: true });
+  }, [navigate]);
 
   const releaseSession = useCallback(async (token: string) => {
     try {
@@ -145,20 +150,25 @@ export default function FreeMail() {
     booted.current = true;
     let cancelled = false;
     (async () => {
-      let saved: string | null = null;
-      try {
-        saved = localStorage.getItem(STORE_KEY);
-      } catch {
-        /* ignore */
-      }
-      if (saved) {
+      // An access URL (/m/<token>) always wins; otherwise try the last mailbox
+      // used in this browser.
+      let candidate = urlToken || '';
+      if (!candidate) {
         try {
-          const d = await api<PublicSession>(`/api/public/session/${saved}`);
+          candidate = localStorage.getItem(STORE_KEY) || '';
+        } catch {
+          candidate = '';
+        }
+      }
+      if (candidate) {
+        try {
+          const d = await api<PublicSession>(`/api/public/session/${candidate}`);
           if (cancelled) return;
           applySession(d);
           await loadMessages(true);
           return;
         } catch {
+          if (urlToken) toast('This mailbox link has expired or was deleted', 'err');
           try {
             localStorage.removeItem(STORE_KEY);
           } catch {
@@ -293,6 +303,27 @@ export default function FreeMail() {
     lastLiveRef.current = Date.now();
   }, [session?.token]);
 
+  const deleteMailbox = async () => {
+    const s = sessionRef.current;
+    if (!s) return;
+    if (!window.confirm('Delete this mailbox and its messages? This cannot be undone.')) return;
+    try {
+      await api(`/api/public/session/${s.token}/release`, { method: 'POST', body: { permanent: true } });
+      toast('Mailbox deleted', 'ok');
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Delete failed', 'err');
+    }
+    sessionRef.current = null;
+    setActiveMsg(null);
+    await claimNew(false);
+  };
+
+  const copyAccessLink = async () => {
+    if (!session) return;
+    const ok = await copyText(`${window.location.origin}/m/${session.token}`);
+    toast(ok ? 'Access link copied' : 'Copy failed', ok ? 'ok' : 'err');
+  };
+
   const openMessage = async (uid: number) => {
     const s = sessionRef.current;
     if (!s) return;
@@ -338,7 +369,7 @@ export default function FreeMail() {
                     : 'Getting an address...'}
               </div>
             </div>
-            <div className="flex items-center gap-2.5">
+            <div className="flex items-center gap-2 flex-wrap">
               <button
                 type="button"
                 className={btn()}
@@ -351,8 +382,14 @@ export default function FreeMail() {
               >
                 <Copy size={14} /> Copy
               </button>
+              <button type="button" className={btn('ghost')} onClick={copyAccessLink} disabled={addrState !== 'ready'}>
+                <Link2 size={14} /> Copy link
+              </button>
               <button type="button" className={btn('primary')} onClick={() => claimNew(true)} disabled={addrState === 'loading'}>
                 <Shuffle size={14} /> Change address
+              </button>
+              <button type="button" className={btn('danger')} onClick={deleteMailbox} disabled={addrState !== 'ready'}>
+                <Trash2 size={14} /> Delete
               </button>
             </div>
           </div>

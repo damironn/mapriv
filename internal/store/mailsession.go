@@ -3,11 +3,30 @@ package store
 import (
 	"database/sql"
 	"errors"
+	"strconv"
 	"time"
 )
 
-// MailSession is a public lease on one mailbox: used for temp-mail web visitors
-// and for API clients (bulk register flows) so no two callers get the same inbox.
+// Session kinds:
+//   - SessionPublic: claimed from the free mail pool. Mailboxes are single-use:
+//     when the lease ends (expiry, release or delete) the account row is
+//     deleted from the database for good.
+//   - SessionAdmin: access link generated in the admin panel with a custom TTL.
+//     When it expires the link dies and the mailbox is unlocked, not deleted.
+const (
+	SessionPublic = "public"
+	SessionAdmin  = "admin"
+)
+
+var (
+	// ErrAccountInUse is returned when a link is requested for a leased mailbox.
+	ErrAccountInUse = errors.New("account is currently in use")
+	// ErrAccountNotValid is returned when a link is requested for a non-valid mailbox.
+	ErrAccountNotValid = errors.New("only valid accounts can be shared")
+)
+
+// MailSession is a lease on one mailbox: claimed from the public pool or shared
+// as an admin access link. The token is the capability used in access URLs.
 type MailSession struct {
 	Token      string
 	AccountID  int64
@@ -15,23 +34,36 @@ type MailSession struct {
 	LastUsedAt string
 	ExpiresAt  string
 	Client     string
+	Kind       string
 	Account    *Account
 }
 
-// expireLeases frees mailboxes whose lease ran out and drops expired sessions.
+// expireLeases handles everything whose time ran out:
+//   - public leases: the mailbox row is deleted (single-use pool)
+//   - admin links: the session is dropped and the mailbox unlocked
+//   - legacy leases without a session row: treated like public ones
 func (s *Store) expireLeases(nowT time.Time) error {
 	nowS := nowT.Format(time.RFC3339)
-	if _, err := s.db.Exec(`DELETE FROM mail_sessions WHERE expires_at < ?`, nowS); err != nil {
+	if _, err := s.db.Exec(`DELETE FROM accounts WHERE id IN (
+		SELECT account_id FROM mail_sessions WHERE expires_at < ? AND kind <> ?)`, nowS, SessionAdmin); err != nil {
 		return err
 	}
-	_, err := s.db.Exec(`UPDATE accounts SET in_use=0, leased_at='', lease_expires_at=''
-		WHERE in_use=1 AND lease_expires_at < ?`, nowS)
+	if _, err := s.db.Exec(`DELETE FROM mail_sessions WHERE expires_at < ? AND kind <> ?`, nowS, SessionAdmin); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(`UPDATE accounts SET in_use=0, leased_at='', lease_expires_at=''
+		WHERE id IN (SELECT account_id FROM mail_sessions WHERE expires_at < ? AND kind = ?)`, nowS, SessionAdmin); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(`DELETE FROM mail_sessions WHERE expires_at < ? AND kind = ?`, nowS, SessionAdmin); err != nil {
+		return err
+	}
+	_, err := s.db.Exec(`DELETE FROM accounts WHERE in_use=1 AND lease_expires_at != '' AND lease_expires_at < ?
+		AND id NOT IN (SELECT account_id FROM mail_sessions)`, nowS)
 	return err
 }
 
-// CleanupMailSessions is the periodic hook called by the server ticker: it
-// releases expired leases, deletes expired session rows and drops sessions whose
-// account no longer exists.
+// CleanupMailSessions is the periodic hook called by the server ticker.
 func (s *Store) CleanupMailSessions() error {
 	if err := s.expireLeases(time.Now().UTC()); err != nil {
 		return err
@@ -40,8 +72,13 @@ func (s *Store) CleanupMailSessions() error {
 	return err
 }
 
-// ClaimAccount leases one random public mailbox that is not currently in use.
-// Returns (nil, nil, nil) when the pool is empty.
+// claimCounterSQL bumps the lifetime public-claim counter kept in settings.
+const claimCounterSQL = `INSERT INTO settings (key, value, updated_at) VALUES ('stat_claims_total','1',?)
+	ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1, updated_at = excluded.updated_at`
+
+// ClaimAccount hands out one never-used public mailbox and leases it.
+// The pool is single-use: an account is handed out at most once and its row is
+// deleted when the lease ends. Returns (nil, nil, nil) when the pool is empty.
 func (s *Store) ClaimAccount(ttl time.Duration, client string) (*Account, *MailSession, error) {
 	nowT := time.Now().UTC()
 	if err := s.expireLeases(nowT); err != nil {
@@ -56,8 +93,8 @@ func (s *Store) ClaimAccount(ttl time.Duration, client string) (*Account, *MailS
 
 	var accID int64
 	err = tx.QueryRow(`SELECT id FROM accounts
-		WHERE is_public=1 AND status='valid' AND retired=0 AND (in_use=0 OR lease_expires_at < ?)
-		ORDER BY in_use ASC, use_count ASC, RANDOM() LIMIT 1`, nowS).Scan(&accID)
+		WHERE is_public=1 AND status='valid' AND retired=0 AND use_count=0 AND in_use=0
+		ORDER BY RANDOM() LIMIT 1`).Scan(&accID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil, nil
 	}
@@ -71,8 +108,11 @@ func (s *Store) ClaimAccount(ttl time.Duration, client string) (*Account, *MailS
 		return nil, nil, err
 	}
 	token := randomSlug() + randomSlug()
-	if _, err := tx.Exec(`INSERT INTO mail_sessions (token, account_id, created_at, last_used_at, expires_at, client)
-		VALUES (?,?,?,?,?,?)`, token, accID, nowS, nowS, expS, client); err != nil {
+	if _, err := tx.Exec(`INSERT INTO mail_sessions (token, account_id, created_at, last_used_at, expires_at, client, kind)
+		VALUES (?,?,?,?,?,?,?)`, token, accID, nowS, nowS, expS, client, SessionPublic); err != nil {
+		return nil, nil, err
+	}
+	if _, err := tx.Exec(claimCounterSQL, nowS); err != nil {
 		return nil, nil, err
 	}
 	acc, err := scanAccount(tx.QueryRow(`SELECT `+accountCols+` FROM accounts WHERE id=?`, accID))
@@ -86,12 +126,59 @@ func (s *Store) ClaimAccount(ttl time.Duration, client string) (*Account, *MailS
 	acc.LeaseExpiresAt = expS
 	acc.LeasedAt = nowS
 	sess := &MailSession{Token: token, AccountID: accID, CreatedAt: nowS, LastUsedAt: nowS,
-		ExpiresAt: expS, Client: client, Account: acc}
+		ExpiresAt: expS, Client: client, Kind: SessionPublic, Account: acc}
 	return acc, sess, nil
 }
 
-// GetMailSession loads a session and its account. With renew=true the lease
-// slides forward by ttl (used on every read so active clients keep the mailbox).
+// CreateAdminLink creates an access link for an account with a custom TTL.
+// Returns (nil, nil) when the account does not exist.
+func (s *Store) CreateAdminLink(accountID int64, ttl time.Duration) (*MailSession, error) {
+	nowT := time.Now().UTC()
+	if err := s.expireLeases(nowT); err != nil {
+		return nil, err
+	}
+	nowS := nowT.Format(time.RFC3339)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	acc, err := scanAccount(tx.QueryRow(`SELECT `+accountCols+` FROM accounts WHERE id=?`, accountID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if acc.Status != "valid" {
+		return nil, ErrAccountNotValid
+	}
+	if acc.InUse {
+		return nil, ErrAccountInUse
+	}
+	expS := nowT.Add(ttl).Format(time.RFC3339)
+	if _, err := tx.Exec(`UPDATE accounts SET in_use=1, leased_at=?, lease_expires_at=? WHERE id=?`,
+		nowS, expS, accountID); err != nil {
+		return nil, err
+	}
+	token := randomSlug() + randomSlug()
+	if _, err := tx.Exec(`INSERT INTO mail_sessions (token, account_id, created_at, last_used_at, expires_at, client, kind)
+		VALUES (?,?,?,?,?,?,?)`, token, accountID, nowS, nowS, expS, "admin", SessionAdmin); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	acc.InUse = true
+	acc.LeasedAt = nowS
+	acc.LeaseExpiresAt = expS
+	return &MailSession{Token: token, AccountID: accountID, CreatedAt: nowS, LastUsedAt: nowS,
+		ExpiresAt: expS, Client: "admin", Kind: SessionAdmin, Account: acc}, nil
+}
+
+// GetMailSession loads a session and its account. Public sessions slide forward
+// by ttl on every read when renew=true; admin links keep their fixed expiry.
 func (s *Store) GetMailSession(token string, ttl time.Duration, renew bool) (*MailSession, error) {
 	if token == "" {
 		return nil, nil
@@ -102,9 +189,9 @@ func (s *Store) GetMailSession(token string, ttl time.Duration, renew bool) (*Ma
 	}
 	sess := &MailSession{}
 	var expires string
-	err := s.db.QueryRow(`SELECT token, account_id, created_at, last_used_at, expires_at, client
+	err := s.db.QueryRow(`SELECT token, account_id, created_at, last_used_at, expires_at, client, kind
 		FROM mail_sessions WHERE token=?`, token).
-		Scan(&sess.Token, &sess.AccountID, &sess.CreatedAt, &sess.LastUsedAt, &expires, &sess.Client)
+		Scan(&sess.Token, &sess.AccountID, &sess.CreatedAt, &sess.LastUsedAt, &expires, &sess.Client, &sess.Kind)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -118,11 +205,12 @@ func (s *Store) GetMailSession(token string, ttl time.Duration, renew bool) (*Ma
 	if err != nil || acc == nil {
 		return nil, err
 	}
-	// Mailbox unpublished, re-checked invalid, or retired → session is dead.
-	if !acc.IsPublic || acc.Status != "valid" || acc.Retired {
+	// Re-checked invalid or retired → session is dead. Public sessions also
+	// require the mailbox to still be published.
+	if acc.Status != "valid" || acc.Retired || (sess.Kind != SessionAdmin && !acc.IsPublic) {
 		return nil, nil
 	}
-	if renew {
+	if renew && sess.Kind != SessionAdmin {
 		newExp := nowT.Add(ttl).Format(time.RFC3339)
 		if _, err := s.db.Exec(`UPDATE mail_sessions SET last_used_at=?, expires_at=? WHERE token=?`,
 			nowT.Format(time.RFC3339), newExp, token); err != nil {
@@ -141,40 +229,44 @@ func (s *Store) GetMailSession(token string, ttl time.Duration, renew bool) (*Ma
 	return sess, nil
 }
 
-// ReleaseMailSession ends a lease immediately. permanent=true also retires the
-// mailbox so it never returns to the pool.
-func (s *Store) ReleaseMailSession(token string, permanent bool) error {
+// ReleaseMailSession ends a session now. Public sessions delete the mailbox row
+// (single-use pool) and report deleted=true. Admin links just drop the link and
+// unlock the mailbox. The permanent flag is kept for API compatibility.
+func (s *Store) ReleaseMailSession(token string, permanent bool) (bool, error) {
 	if token == "" {
-		return nil
+		return false, nil
 	}
 	var accountID int64
-	err := s.db.QueryRow(`SELECT account_id FROM mail_sessions WHERE token=?`, token).Scan(&accountID)
+	var kind string
+	err := s.db.QueryRow(`SELECT account_id, kind FROM mail_sessions WHERE token=?`, token).Scan(&accountID, &kind)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	if _, err := s.db.Exec(`DELETE FROM mail_sessions WHERE token=?`, token); err != nil {
-		return err
+		return false, err
 	}
-	if _, err := s.db.Exec(`UPDATE accounts SET in_use=0, leased_at='', lease_expires_at='' WHERE id=?`, accountID); err != nil {
-		return err
+	if kind == SessionAdmin {
+		_, err = s.db.Exec(`UPDATE accounts SET in_use=0, leased_at='', lease_expires_at='' WHERE id=?`, accountID)
+		return false, err
 	}
-	if permanent {
-		_, err = s.db.Exec(`UPDATE accounts SET retired=1 WHERE id=?`, accountID)
-		return err
+	if _, err = s.db.Exec(`DELETE FROM accounts WHERE id=?`, accountID); err != nil {
+		return false, err
 	}
-	return nil
+	return true, nil
 }
 
-// PublicPoolStats returns aggregate pool numbers without exposing addresses.
+// PublicPoolStats returns aggregate pool numbers. The pool contains mailboxes
+// that have never been handed out plus the ones currently leased (a mailbox
+// leaves the pool when its lease ends).
 func (s *Store) PublicPoolStats() (total, available, inUse int, err error) {
 	nowS := time.Now().UTC().Format(time.RFC3339)
 	err = s.db.QueryRow(`SELECT COUNT(*),
 		COALESCE(SUM(CASE WHEN in_use=0 OR lease_expires_at < ? THEN 1 ELSE 0 END),0),
 		COALESCE(SUM(CASE WHEN in_use=1 AND lease_expires_at >= ? THEN 1 ELSE 0 END),0)
-		FROM accounts WHERE is_public=1 AND status='valid' AND retired=0`, nowS, nowS).
+		FROM accounts WHERE is_public=1 AND status='valid' AND retired=0 AND (use_count=0 OR in_use=1)`, nowS, nowS).
 		Scan(&total, &available, &inUse)
 	return
 }
@@ -184,15 +276,38 @@ func (s *Store) CountAvailableAccounts() (int, error) {
 	nowS := time.Now().UTC().Format(time.RFC3339)
 	var n int
 	err := s.db.QueryRow(`SELECT COUNT(*) FROM accounts WHERE is_public=1 AND status='valid' AND retired=0
-		AND (in_use=0 OR lease_expires_at < ?)`, nowS).Scan(&n)
+		AND use_count=0 AND (in_use=0 OR lease_expires_at < ?)`, nowS).Scan(&n)
 	return n, err
 }
 
-// PublicClaimCount is the lifetime number of claims served from the public pool
-// (sum of use_count over currently public mailboxes).
+// PublicClaimCount is the lifetime number of public claims (kept as a counter in
+// settings because claimed mailboxes are deleted when their lease ends).
 func (s *Store) PublicClaimCount() (int64, error) {
-	var n int64
-	err := s.db.QueryRow(`SELECT COALESCE(SUM(use_count),0) FROM accounts
-		WHERE is_public=1 AND status='valid' AND retired=0`).Scan(&n)
-	return n, err
+	var v string
+	err := s.db.QueryRow(`SELECT value FROM settings WHERE key='stat_claims_total'`).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	n, _ := strconv.ParseInt(v, 10, 64)
+	return n, nil
+}
+
+// ensureClaimCounter seeds the lifetime claim counter from use_count the first
+// time this version runs, so claims from older databases stay counted.
+func (s *Store) ensureClaimCounter() error {
+	var v string
+	err := s.db.QueryRow(`SELECT value FROM settings WHERE key='stat_claims_total'`).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		var sum int64
+		if e := s.db.QueryRow(`SELECT COALESCE(SUM(use_count),0) FROM accounts`).Scan(&sum); e != nil {
+			return e
+		}
+		_, e := s.db.Exec(`INSERT INTO settings (key, value, updated_at) VALUES ('stat_claims_total',?,?)`,
+			strconv.FormatInt(sum, 10), now())
+		return e
+	}
+	return err
 }

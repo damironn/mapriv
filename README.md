@@ -37,6 +37,8 @@ It checks IMAP `email:password` combos, stores the valid mailboxes in SQLite, pu
 **Free mail**
 - Exclusive mailbox lease per session: one mailbox cannot be handed to two callers at once.
 - Sliding TTL (`public_session_minutes`, default 10): active sessions keep extending.
+- Access URL `/m/<token>`: reopen the same mailbox (bookmark or share it) while its lease is still active.
+- Single-use pool: when a lease ends (expiry, Change address, or **Delete**) the mailbox row is deleted from the database, so it never returns to the free mail pool. **Delete** removes the mailbox and its messages permanently.
 - Live inbox over Server-Sent Events (`hello`, `mail`, `expired`) with a 10 second polling fallback.
 - Newest 5 messages per page, keyword search, full message reader with sanitized HTML.
 - OTP / code / link extraction on every message (`otp`, `codes`, `links`).
@@ -50,7 +52,7 @@ It checks IMAP `email:password` combos, stores the valid mailboxes in SQLite, pu
 - `auto_publish`: valid accounts go straight into the public pool (can be turned off).
 
 **Admin panel**
-- Accounts: filter/search, pagination, publish toggle per row, **Publish all**, **Remove duplicates**, **Copy all** (`email|password|host:port`), **Delete all**, export, single delete. Publishing (`Publish all`) also removes duplicates first; the background ticker dedupes every 5 minutes.
+- Accounts: filter/search, pagination, publish toggle per row, **Publish all**, **Remove duplicates**, **Copy all** (`email|password|host:port`), **Delete all**, export, single delete. Per row, **Link** generates a shareable access URL (`/m/<token>`) with a custom expiry in minutes; the link locks the mailbox while active and simply expires (the mailbox is kept) when it runs out. Publishing (`Publish all`) also removes duplicates first; the background ticker dedupes every 5 minutes.
 - Filter: paste a combo list, remove duplicates (by email / email+password / exact line), drop invalid lines, strip extra tokens (captcha, tags, spaces), then **Copy all** as clean `email:password`. Runs entirely in the browser, nothing is stored.
 - Mailbox viewer: login over IMAP, folders, search, read message, move to Trash / delete.
 - Users: create/edit/delete, role, quota, suspend, unlimited, quota reset.
@@ -194,7 +196,7 @@ The base URL is whatever host serves the app. The docs page builds every URL fro
 | `GET` | `/api/public/session/{token}/otp?q=&after=` | Newest matching message with extracted OTP/link (single check). |
 | `GET` | `/api/public/session/{token}/wait?q=&after=&timeout=` | Long-poll up to 30 seconds for the next matching message. |
 | `GET` | `/api/public/session/{token}/events` | Server-Sent Events stream: `hello`, `mail`, `expired`. |
-| `POST` | `/api/public/session/{token}/release` | End the lease; body `{"permanent":true}` retires the address. |
+| `POST` | `/api/public/session/{token}/release` | Delete the mailbox (single-use pool). Response carries `deleted:true`; admin links only end the link. |
 
 Quick flow:
 
@@ -221,6 +223,7 @@ Notes:
 - There is no API key: the session token returned by `POST /api/public/session` is the capability.
 - One mailbox is tied to one active session; other callers get a different address.
 - The session TTL slides on every call (`public_session_minutes`, default 10).
+- Mailboxes are single-use: when a lease expires, is released or deleted, the account row is removed from the database and the pool shrinks by one.
 - Errors use `{"success":false,"error":"..."}` with HTTP `400`, `404`, `429`, `502` or `503`.
 - SSE endpoints push updates (`stats` for pool counters, `hello`/`mail`/`expired` for a mailbox session). When a proxy buffers `text/event-stream`, the web UI falls back to polling (2s for counters, 10s for the inbox) and the **Live** badge only shows while frames actually arrive.
 

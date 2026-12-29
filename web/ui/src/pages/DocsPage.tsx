@@ -145,7 +145,7 @@ curl -s "$B/api/public/session/$TOKEN/messages"
 curl -s "$B/api/public/session/$TOKEN/wait?after=$UID&q=site&timeout=25"
 # {"found":true,"otp":"482913","links":["https://site.tld/verify?token=..."]}
 
-# 4. release the mailbox ("permanent":true retires it)
+# 4. delete the mailbox (single-use: removed from the pool for good)
 curl -s -X POST -d '{"permanent":false}' "$B/api/public/session/$TOKEN/release"`;
 
 export default function DocsPage() {
@@ -231,7 +231,15 @@ export default function DocsPage() {
                 No API key. <code className="font-mono text-[12px] bg-white/5 px-1.5 py-0.5 rounded text-ink">POST /api/public/session</code>{' '}
                 returns <code className="font-mono text-[12px] bg-white/5 px-1.5 py-0.5 rounded text-ink">token</code>; pass it in the path.
               </li>
-              <li>One mailbox is tied to a single active session, so other callers get a different address.</li>
+              <li>
+                One mailbox is tied to a single active session, so other callers get a different address. The pool is
+                single-use: once a lease ends (expiry, release or delete) the mailbox is removed for good.
+              </li>
+              <li>
+                Access URL:{' '}
+                <code className="font-mono text-[12px] bg-white/5 px-1.5 py-0.5 rounded text-ink">/m/{'{token}'}</code>{' '}
+                reopens the same mailbox while the lease is still active.
+              </li>
               <li>
                 TTL sliding <code className="font-mono text-[12px] bg-white/5 px-1.5 py-0.5 rounded text-ink">public_session_minutes</code>{' '}
                 (default 10): every call extends the lease. An expired token returns 404.
@@ -296,8 +304,8 @@ export default function DocsPage() {
               <Endpoint
                 method="POST"
                 path="/api/public/session/{token}/release"
-                desc="End the session. Optional body: permanent true keeps the address out of the pool for good."
-                response={`{"success":true,"released":true,"permanent":false,"available":13}`}
+                desc="Delete the mailbox now. Public mailboxes are single-use, so the session ends and the account row is removed from the pool for good."
+                response={`{"success":true,"released":true,"deleted":true,"permanent":false,"available":13}`}
               />
             </div>
           </section>

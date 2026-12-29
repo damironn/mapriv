@@ -801,24 +801,31 @@ func TestPublicSessionFlow(t *testing.T) {
 		t.Fatalf("expected 1 search hit in session inbox, got %v", hit)
 	}
 
-	// Release #1 → it becomes available again and is the next one handed out.
+	// Releasing a public mailbox deletes it for good (single-use pool): its token
+	// dies, the account row is removed and it is never handed out again.
 	rel := anon.mustOK("POST", "/api/public/session/"+token1+"/release", map[string]any{"permanent": false}, "")
-	if int(rel["available"].(float64)) != 1 {
-		t.Fatalf("expected 1 available after release, got %v", rel)
+	if rel["deleted"] != true || int(rel["available"].(float64)) != 0 {
+		t.Fatalf("expected deleted release with 0 available, got %v", rel)
 	}
 	if code, _ := anon.do("GET", "/api/public/session/"+token1+"/messages", nil, ""); code != 404 {
 		t.Fatalf("expected 404 after release, got %d", code)
 	}
-	s3 := anon.mustOK("POST", "/api/public/session", nil, "")
-	if s3["email"] != email1 {
-		t.Fatalf("expected released mailbox %s to be reissued, got %s", email1, s3["email"])
+	if gone, err := a.store.GetAccountByEmail(email1); err != nil || gone != nil {
+		t.Fatalf("expected released mailbox %s deleted from the database, got %v (%v)", email1, gone, err)
 	}
-
-	// Permanent release retires mailbox #2 → it leaves the pool for good.
-	anon.mustOK("POST", "/api/public/session/"+token2+"/release", map[string]any{"permanent": true}, "")
+	if code, _ := anon.do("POST", "/api/public/session", nil, ""); code != 503 {
+		t.Fatalf("expected 503 (only mailbox #2 is leased), got %d", code)
+	}
 	pool = anon.mustOK("GET", "/api/public/mailboxes", nil, "")
 	if pool["total"].(float64) != 1 || pool["available"].(float64) != 0 || pool["in_use"].(float64) != 1 {
-		t.Fatalf("expected retired mailbox gone (1 public, 0 available, 1 in use), got %v", pool)
+		t.Fatalf("expected 1 pooled (leased) mailbox after release, got %v", pool)
+	}
+
+	// Releasing #2 deletes the last mailbox → empty pool.
+	anon.mustOK("POST", "/api/public/session/"+token2+"/release", map[string]any{"permanent": true}, "")
+	pool = anon.mustOK("GET", "/api/public/mailboxes", nil, "")
+	if pool["total"].(float64) != 0 || pool["available"].(float64) != 0 || pool["in_use"].(float64) != 0 {
+		t.Fatalf("expected empty pool after both releases, got %v", pool)
 	}
 	// Unknown token → 404.
 	if code, _ := anon.do("GET", "/api/public/session/nope", nil, ""); code != 404 {
@@ -1561,5 +1568,97 @@ func TestDedupeAndTenMinuteTTL(t *testing.T) {
 	exp := s1["expires_in"].(float64)
 	if exp < 550 || exp > 600 {
 		t.Fatalf("expected a 10 minute lease (<=600s left), got %v", exp)
+	}
+}
+
+func TestAdminAccessLinkAndSingleUsePool(t *testing.T) {
+	a, host, port := newApp(t)
+	seed := func(email string) *store.Account {
+		acc := &store.Account{
+			Email: email, Password: testPass, Server: fmt.Sprintf("%s:%d", host, port),
+			Host: host, Port: port, Status: "valid", IsPublic: true,
+		}
+		if _, err := a.store.UpsertAccount(acc); err != nil {
+			t.Fatalf("seed %q: %v", email, err)
+		}
+		got, err := a.store.GetAccountByEmail(email)
+		if err != nil || got == nil {
+			t.Fatalf("load seeded %q: %v", email, err)
+		}
+		return got
+	}
+	linkAcc := seed("link@test.local")
+	seed("once@test.local")
+
+	a.mustOK("POST", "/auth/login", map[string]string{"username": adminUser, "password": adminPass}, "")
+
+	// Admin generates an access link with a custom expiry (30 minutes).
+	link := a.mustOK("POST", fmt.Sprintf("/admin/accounts/%d/link", linkAcc.ID), map[string]any{"minutes": 30}, "")
+	tok, _ := link["token"].(string)
+	if tok == "" || link["url"] != "/m/"+tok {
+		t.Fatalf("unexpected link payload: %v", link)
+	}
+	if exp := link["expires_in"].(float64); exp < 30*60-10 || exp > 30*60 {
+		t.Fatalf("expected ~1800s link expiry, got %v", exp)
+	}
+
+	anonJar, _ := cookiejar.New(nil)
+	anon := &app{t: t, srv: a.srv, store: a.store, mgr: a.mgr, client: &http.Client{Jar: anonJar, Timeout: 30 * time.Second}}
+
+	// The link token reads that mailbox through the public API.
+	info := anon.mustOK("GET", "/api/public/session/"+tok, nil, "")
+	if info["email"] != "link@test.local" {
+		t.Fatalf("link token opened wrong mailbox: %v", info)
+	}
+
+	// While linked, the public claim must not hand that mailbox out.
+	s1 := anon.mustOK("POST", "/api/public/session", nil, "")
+	if s1["email"] != "once@test.local" {
+		t.Fatalf("expected the non-linked mailbox, got %v", s1["email"])
+	}
+	if code, _ := anon.do("POST", "/api/public/session", nil, ""); code != 503 {
+		t.Fatalf("expected 503 with the other mailbox locked by the admin link, got %d", code)
+	}
+
+	// Ending an admin link unlocks the mailbox instead of deleting it.
+	rel := anon.mustOK("POST", "/api/public/session/"+tok+"/release", map[string]any{"permanent": false}, "")
+	if rel["deleted"] != false {
+		t.Fatalf("admin link release must not delete the account: %v", rel)
+	}
+	if still, err := a.store.GetAccountByEmail("link@test.local"); err != nil || still == nil || still.InUse {
+		t.Fatalf("expected link mailbox kept and unlocked, got %v (%v)", still, err)
+	}
+
+	// Public release deletes the mailbox for good (single-use pool).
+	pubRel := anon.mustOK("POST", "/api/public/session/"+s1["token"].(string)+"/release", map[string]any{"permanent": false}, "")
+	if pubRel["deleted"] != true {
+		t.Fatalf("public release must delete the mailbox: %v", pubRel)
+	}
+	if gone, _ := a.store.GetAccountByEmail("once@test.local"); gone != nil {
+		t.Fatalf("released public mailbox still in database: %v", gone)
+	}
+
+	// An expired public lease deletes its mailbox; an expired admin link keeps it.
+	// Unpublish the link mailbox so the short claim below is deterministic.
+	if err := a.store.SetAccountPublic(linkAcc.ID, false); err != nil {
+		t.Fatalf("unpublish link mailbox: %v", err)
+	}
+	seed("expire-public@test.local")
+	if _, _, err := a.store.ClaimAccount(1200*time.Millisecond, "test"); err != nil {
+		t.Fatalf("short claim: %v", err)
+	}
+	linkAcc2 := seed("expire-admin@test.local")
+	if _, err := a.store.CreateAdminLink(linkAcc2.ID, 1200*time.Millisecond); err != nil {
+		t.Fatalf("short admin link: %v", err)
+	}
+	time.Sleep(2500 * time.Millisecond)
+	if err := a.store.CleanupMailSessions(); err != nil {
+		t.Fatalf("cleanup: %v", err)
+	}
+	if gone, _ := a.store.GetAccountByEmail("expire-public@test.local"); gone != nil {
+		t.Fatalf("expired public lease must delete the mailbox, got %v", gone)
+	}
+	if kept, err := a.store.GetAccountByEmail("expire-admin@test.local"); err != nil || kept == nil || kept.InUse {
+		t.Fatalf("expired admin link must keep + unlock the mailbox, got %v (%v)", kept, err)
 	}
 }

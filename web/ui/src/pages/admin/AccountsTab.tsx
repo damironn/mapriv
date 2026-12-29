@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Inbox, Trash2, Copy, Send, RefreshCw } from 'lucide-react';
-import { Empty, useToast } from '../../components/ui';
+import { Inbox, Trash2, Copy, Send, RefreshCw, Link2 } from 'lucide-react';
+import { Empty, Modal, ModalClose, useToast } from '../../components/ui';
+import { CopyButton } from '../../components/Code';
 import { api, qs } from '../../lib/api';
 import type { Account } from '../../lib/types';
-import { btn, inputCls, tableWrapCls, thCls, tdCls } from '../../lib/ui';
+import { btn, fieldCls, inputCls, tableWrapCls, thCls, tdCls } from '../../lib/ui';
 import { cn, copyText, fmtDate } from '../../lib/utils';
 
 const PER_PAGE = 25;
@@ -16,6 +17,10 @@ export default function AccountsTab({ onOpenInbox }: { onOpenInbox: (email: stri
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(false);
+  const [linkFor, setLinkFor] = useState<Account | null>(null);
+  const [linkMinutes, setLinkMinutes] = useState('10');
+  const [linkBusy, setLinkBusy] = useState(false);
+  const [linkOut, setLinkOut] = useState<{ url: string; expires_at: string; expires_in: number } | null>(null);
 
   const load = useCallback(
     async (p: number, f: typeof filters) => {
@@ -83,6 +88,31 @@ export default function AccountsTab({ onOpenInbox }: { onOpenInbox: (email: stri
       toast(ok ? `${d.count} accounts copied (email|password|host:port)` : 'Copy failed', ok ? 'ok' : 'err');
     } catch (err) {
       toast(err instanceof Error ? err.message : 'Export failed', 'err');
+    }
+  };
+
+  const openLinkModal = (a: Account) => {
+    setLinkFor(a);
+    setLinkMinutes('10');
+    setLinkOut(null);
+  };
+
+  const createLink = async () => {
+    if (!linkFor) return;
+    setLinkBusy(true);
+    try {
+      const mins = Math.max(1, Math.min(43200, Math.round(Number(linkMinutes) || 10)));
+      const d = await api<{ url: string; expires_at: string; expires_in: number }>(
+        `/admin/accounts/${linkFor.id}/link`,
+        { method: 'POST', body: { minutes: mins } },
+      );
+      setLinkOut(d);
+      toast('Access link created', 'ok');
+      void load(page, filters);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Could not create link', 'err');
+    } finally {
+      setLinkBusy(false);
     }
   };
 
@@ -246,6 +276,9 @@ export default function AccountsTab({ onOpenInbox }: { onOpenInbox: (email: stri
                   </td>
                   <td className={cn(tdCls, 'whitespace-nowrap')}>
                     <div className="flex items-center gap-1.5">
+                      <button type="button" className={btn('ghost', 'sm')} onClick={() => openLinkModal(a)} title="Create a shareable access link with custom expiry">
+                        <Link2 size={13} /> Link
+                      </button>
                       <button type="button" className={btn('default', 'sm')} onClick={() => onOpenInbox(a.email, a.password)}>
                         <Inbox size={13} /> Inbox
                       </button>
@@ -272,6 +305,46 @@ export default function AccountsTab({ onOpenInbox }: { onOpenInbox: (email: stri
           Next →
         </button>
       </div>
+
+      {linkFor && (
+        <Modal onClose={() => setLinkFor(null)}>
+          <div className="flex items-center justify-between mb-1">
+            <h3 className="text-[17px] font-bold">Access link</h3>
+            <ModalClose onClose={() => setLinkFor(null)} />
+          </div>
+          <p className="text-xs text-dim mb-3 break-all">{linkFor.email}</p>
+
+          <div className="flex items-end gap-2">
+            <label className={fieldCls}>
+              Expires in (minutes)
+              <input
+                className={inputCls}
+                type="number"
+                min={1}
+                max={43200}
+                value={linkMinutes}
+                onChange={(e) => setLinkMinutes(e.target.value)}
+              />
+            </label>
+            <button type="button" className={btn('primary')} onClick={createLink} disabled={linkBusy}>
+              {linkBusy ? 'Creating...' : 'Generate link'}
+            </button>
+          </div>
+
+          {linkOut && (
+            <div className="mt-3 rounded-lg border border-line bg-[#0b0e14] p-3">
+              <div className="text-[11px] uppercase tracking-wider text-dim font-bold mb-1">Shareable URL</div>
+              <div className="font-mono text-[12px] text-accent2 break-all">{window.location.origin + linkOut.url}</div>
+              <div className="flex items-center justify-between gap-2 mt-2.5">
+                <span className="text-[11.5px] text-dim">
+                  Expires {fmtDate(linkOut.expires_at)} ({Math.max(1, Math.round(linkOut.expires_in / 60))} min)
+                </span>
+                <CopyButton text={window.location.origin + linkOut.url} />
+              </div>
+            </div>
+          )}
+        </Modal>
+      )}
     </div>
   );
 }

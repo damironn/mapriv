@@ -18,6 +18,7 @@ export default function App() {
     <BrowserRouter>
       <Routes>
         <Route path="/" element={<FreeMail />} />
+        <Route path="/m/:token" element={<FreeMail />} />
         <Route path={ADMIN_PATH} element={<Admin />} />
         <Route path="/docs" element={<DocsPage />} />
         <Route path="/status" element={<StatusPage />} />

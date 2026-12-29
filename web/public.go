@@ -307,12 +307,13 @@ func (s *Server) handlePublicSessionRelease(w http.ResponseWriter, r *http.Reque
 		Permanent bool `json:"permanent"`
 	}
 	_ = readJSON(r, &req)
-	if err := s.st.ReleaseMailSession(token, req.Permanent); err != nil {
+	deleted, err := s.st.ReleaseMailSession(token, req.Permanent)
+	if err != nil {
 		fail(w, 500, err.Error())
 		return
 	}
 	avail, _ := s.st.CountAvailableAccounts()
-	ok(w, map[string]any{"released": true, "permanent": req.Permanent, "available": avail})
+	ok(w, map[string]any{"released": true, "deleted": deleted, "permanent": req.Permanent, "available": avail})
 }
 
 // publicStatsData collects the aggregate numbers used by /api/public/stats,

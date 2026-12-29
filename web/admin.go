@@ -2,10 +2,14 @@ package web
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
+
+	"mapriv/internal/store"
 )
 
 type settingMeta struct {
@@ -430,6 +434,53 @@ func (s *Server) handleBulkPatchAccounts(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	ok(w, map[string]any{"updated": n, "is_public": *req.IsPublic, "deduped": deduped})
+}
+
+// POST /admin/accounts/{id}/link — create a shareable access link (custom TTL).
+func (s *Server) handleCreateAccountLink(w http.ResponseWriter, r *http.Request) {
+	id, okID := pathInt(r, "id")
+	if !okID {
+		fail(w, 400, "Invalid account id")
+		return
+	}
+	var req struct {
+		Minutes int `json:"minutes"`
+	}
+	_ = readJSON(r, &req)
+	mins := req.Minutes
+	if mins <= 0 {
+		mins = 10
+	}
+	if mins > 43200 {
+		mins = 43200
+	}
+	sess, err := s.st.CreateAdminLink(int64(id), time.Duration(mins)*time.Minute)
+	if errors.Is(err, store.ErrAccountInUse) {
+		fail(w, 409, "Account is currently in use")
+		return
+	}
+	if errors.Is(err, store.ErrAccountNotValid) {
+		fail(w, 400, "Only valid accounts can be shared")
+		return
+	}
+	if err != nil {
+		fail(w, 500, err.Error())
+		return
+	}
+	if sess == nil {
+		fail(w, 404, "Account not found")
+		return
+	}
+	expiresIn := 0
+	if t, perr := time.Parse(time.RFC3339, sess.ExpiresAt); perr == nil {
+		if d := time.Until(t); d > 0 {
+			expiresIn = int(d.Seconds())
+		}
+	}
+	ok(w, map[string]any{
+		"url": "/m/" + sess.Token, "token": sess.Token, "email": sess.Account.Email,
+		"expires_at": sess.ExpiresAt, "expires_in": expiresIn, "minutes": mins,
+	})
 }
 
 // POST /admin/accounts/dedupe — remove duplicate account rows (same email

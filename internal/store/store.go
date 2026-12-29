@@ -86,7 +86,8 @@ CREATE TABLE IF NOT EXISTS mail_sessions (
   created_at TEXT NOT NULL,
   last_used_at TEXT NOT NULL,
   expires_at TEXT NOT NULL,
-  client TEXT NOT NULL DEFAULT ''
+  client TEXT NOT NULL DEFAULT '',
+  kind TEXT NOT NULL DEFAULT 'public'
 );
 CREATE INDEX IF NOT EXISTS idx_mail_sessions_account ON mail_sessions(account_id);
 CREATE TABLE IF NOT EXISTS imap_cache (
@@ -130,7 +131,12 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	return &Store{db: db}, nil
+	st := &Store{db: db}
+	if err := st.ensureClaimCounter(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return st, nil
 }
 
 // migrate adds columns introduced after the first release (SQLite has no IF NOT EXISTS for columns).
@@ -164,6 +170,29 @@ func migrate(db *sql.DB) error {
 			if _, err := db.Exec(`ALTER TABLE accounts ADD COLUMN ` + col.name + ` ` + col.ddl); err != nil {
 				return err
 			}
+		}
+	}
+	// mail_sessions.kind separates single-use public leases from admin access links.
+	rows2, err := db.Query(`PRAGMA table_info(mail_sessions)`)
+	if err != nil {
+		return err
+	}
+	haveMS := map[string]bool{}
+	for rows2.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows2.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			rows2.Close()
+			return err
+		}
+		haveMS[name] = true
+	}
+	rows2.Close()
+	if !haveMS["kind"] {
+		if _, err := db.Exec(`ALTER TABLE mail_sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'public'`); err != nil {
+			return err
 		}
 	}
 	return nil

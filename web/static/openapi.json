@@ -119,7 +119,8 @@
               }
             }
           }
-        }
+        },
+        "description": "Session info + sliding renewal. The token is also the access URL handle: /m/{token}."
       }
     },
     "/api/public/session/{token}/messages": {
@@ -373,7 +374,7 @@
         "tags": [
           "Session"
         ],
-        "summary": "Akhiri sesi (kembalikan / pensiunkan mailbox)",
+        "summary": "Delete the mailbox (single-use pool)",
         "parameters": [
           {
             "$ref": "#/components/parameters/Token"
@@ -389,7 +390,7 @@
                   "permanent": {
                     "type": "boolean",
                     "default": false,
-                    "description": "true = mailbox tidak pernah kembali ke pool"
+                    "description": "Kept for compatibility; public mailboxes are always deleted on release."
                   }
                 }
               }
@@ -415,13 +416,18 @@
                     },
                     "available": {
                       "type": "integer"
+                    },
+                    "deleted": {
+                      "type": "boolean",
+                      "description": "true when the account row was deleted (public mailbox)"
                     }
                   }
                 }
               }
             }
           }
-        }
+        },
+        "description": "Ends the session and removes the mailbox from the pool for good. Public mailboxes are single-use: expiry, release and delete all delete the account row. Admin access links only end the link."
       }
     },
     "/api/public/stats": {
