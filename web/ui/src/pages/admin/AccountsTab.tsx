@@ -9,12 +9,16 @@ import { cn, copyText, fmtDate } from '../../lib/utils';
 
 const PER_PAGE = 25;
 
-const LINK_PRESETS: Array<[string, number]> = [
-  ['10 min', 10],
-  ['1 hour', 60],
-  ['1 day', 1440],
-  ['7 days', 10080],
-  ['30 days', 43200],
+type LinkUnit = 'min' | 'hour' | 'day';
+
+const UNIT_MINUTES: Record<LinkUnit, number> = { min: 1, hour: 60, day: 1440 };
+
+const LINK_PRESETS: Array<[string, number, LinkUnit]> = [
+  ['10 min', 10, 'min'],
+  ['1 hour', 1, 'hour'],
+  ['1 day', 1, 'day'],
+  ['7 days', 7, 'day'],
+  ['30 days', 30, 'day'],
 ];
 
 function fmtSpan(minutes: number): string {
@@ -32,7 +36,8 @@ export default function AccountsTab({ onOpenInbox }: { onOpenInbox: (email: stri
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(false);
   const [linkFor, setLinkFor] = useState<Account | null>(null);
-  const [linkMinutes, setLinkMinutes] = useState('10');
+  const [linkValue, setLinkValue] = useState('10');
+  const [linkUnit, setLinkUnit] = useState<LinkUnit>('min');
   const [linkBusy, setLinkBusy] = useState(false);
   const [linkOut, setLinkOut] = useState<{ url: string; expires_at: string; expires_in: number } | null>(null);
 
@@ -107,7 +112,8 @@ export default function AccountsTab({ onOpenInbox }: { onOpenInbox: (email: stri
 
   const openLinkModal = (a: Account) => {
     setLinkFor(a);
-    setLinkMinutes('10');
+    setLinkValue('10');
+    setLinkUnit('min');
     setLinkOut(null);
   };
 
@@ -115,7 +121,7 @@ export default function AccountsTab({ onOpenInbox }: { onOpenInbox: (email: stri
     if (!linkFor) return;
     setLinkBusy(true);
     try {
-      const mins = Math.max(1, Math.min(43200, Math.round(Number(linkMinutes) || 10)));
+      const mins = Math.max(1, Math.min(43200, Math.round((Number(linkValue) || 10) * UNIT_MINUTES[linkUnit])));
       const d = await api<{ url: string; expires_at: string; expires_in: number }>(
         `/admin/accounts/${linkFor.id}/link`,
         { method: 'POST', body: { minutes: mins } },
@@ -396,14 +402,17 @@ export default function AccountsTab({ onOpenInbox }: { onOpenInbox: (email: stri
           <p className="text-xs text-dim mb-3 break-all">{linkFor.email}</p>
 
           <div className="flex flex-wrap gap-1.5 mb-3">
-            {LINK_PRESETS.map(([label, m]) => (
+            {LINK_PRESETS.map(([label, amount, unit]) => (
               <button
-                key={m}
+                key={label}
                 type="button"
-                onClick={() => setLinkMinutes(String(m))}
+                onClick={() => {
+                  setLinkValue(String(amount));
+                  setLinkUnit(unit);
+                }}
                 className={cn(
                   'px-2.5 py-1 rounded-full border text-[11.5px] font-semibold cursor-pointer transition-colors',
-                  Number(linkMinutes) === m
+                  Number(linkValue) === amount && linkUnit === unit
                     ? 'border-accent/60 bg-accent/15 text-accent2'
                     : 'border-line2 bg-white/[0.03] text-muted hover:text-ink',
                 )}
@@ -414,16 +423,27 @@ export default function AccountsTab({ onOpenInbox }: { onOpenInbox: (email: stri
           </div>
 
           <div className="flex items-end gap-2">
-            <label className={fieldCls}>
-              Expires in (minutes)
-              <input
-                className={inputCls}
-                type="number"
-                min={1}
-                max={43200}
-                value={linkMinutes}
-                onChange={(e) => setLinkMinutes(e.target.value)}
-              />
+            <label className={cn(fieldCls, 'flex-1 min-w-0')}>
+              Expires in
+              <div className="flex items-center gap-1.5">
+                <input
+                  className={inputCls}
+                  type="number"
+                  min={1}
+                  max={43200}
+                  value={linkValue}
+                  onChange={(e) => setLinkValue(e.target.value)}
+                />
+                <select
+                  className={cn(inputCls, 'w-auto shrink-0')}
+                  value={linkUnit}
+                  onChange={(e) => setLinkUnit(e.target.value as LinkUnit)}
+                >
+                  <option value="min">minutes</option>
+                  <option value="hour">hours</option>
+                  <option value="day">days</option>
+                </select>
+              </div>
             </label>
             <button type="button" className={btn('primary')} onClick={createLink} disabled={linkBusy}>
               {linkBusy ? 'Creating...' : 'Generate link'}
