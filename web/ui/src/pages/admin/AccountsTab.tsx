@@ -9,6 +9,20 @@ import { cn, copyText, fmtDate } from '../../lib/utils';
 
 const PER_PAGE = 25;
 
+const LINK_PRESETS: Array<[string, number]> = [
+  ['10 min', 10],
+  ['1 hour', 60],
+  ['1 day', 1440],
+  ['7 days', 10080],
+  ['30 days', 43200],
+];
+
+function fmtSpan(minutes: number): string {
+  if (minutes >= 1440 && minutes % 1440 === 0) return `${minutes / 1440} day${minutes === 1440 ? '' : 's'}`;
+  if (minutes >= 60 && minutes % 60 === 0) return `${minutes / 60} hour${minutes === 60 ? '' : 's'}`;
+  return `${minutes} min`;
+}
+
 export default function AccountsTab({ onOpenInbox }: { onOpenInbox: (email: string, pass: string) => void }) {
   const { toast } = useToast();
   const [draft, setDraft] = useState({ status: '', public: '', q: '' });
@@ -373,6 +387,24 @@ export default function AccountsTab({ onOpenInbox }: { onOpenInbox: (email: stri
           </div>
           <p className="text-xs text-dim mb-3 break-all">{linkFor.email}</p>
 
+          <div className="flex flex-wrap gap-1.5 mb-3">
+            {LINK_PRESETS.map(([label, m]) => (
+              <button
+                key={m}
+                type="button"
+                onClick={() => setLinkMinutes(String(m))}
+                className={cn(
+                  'px-2.5 py-1 rounded-full border text-[11.5px] font-semibold cursor-pointer transition-colors',
+                  Number(linkMinutes) === m
+                    ? 'border-accent/60 bg-accent/15 text-accent2'
+                    : 'border-line2 bg-white/[0.03] text-muted hover:text-ink',
+                )}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
           <div className="flex items-end gap-2">
             <label className={fieldCls}>
               Expires in (minutes)
@@ -396,7 +428,7 @@ export default function AccountsTab({ onOpenInbox }: { onOpenInbox: (email: stri
               <div className="font-mono text-[12px] text-accent2 break-all">{window.location.origin + linkOut.url}</div>
               <div className="flex items-center justify-between gap-2 mt-2.5">
                 <span className="text-[11.5px] text-dim">
-                  Expires {fmtDate(linkOut.expires_at)} ({Math.max(1, Math.round(linkOut.expires_in / 60))} min)
+                  Expires {fmtDate(linkOut.expires_at)} ({fmtSpan(Math.max(1, Math.round(linkOut.expires_in / 60)))})
                 </span>
                 <CopyButton text={window.location.origin + linkOut.url} />
               </div>
