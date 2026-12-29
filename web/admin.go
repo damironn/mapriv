@@ -523,6 +523,16 @@ func (s *Server) handleDeleteAllAccounts(w http.ResponseWriter, r *http.Request)
 	status := r.URL.Query().Get("status")
 	public := r.URL.Query().Get("public")
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	confirm := r.URL.Query().Get("confirm")
+	unfiltered := status == "" && public == "" && q == ""
+	if unfiltered && confirm != "DELETE" {
+		fail(w, 400, "Deleting every account requires confirm=DELETE")
+		return
+	}
+	if !unfiltered && confirm == "" {
+		fail(w, 400, "Pass confirm=yes to delete accounts matching the filter")
+		return
+	}
 	n, err := s.st.DeleteAccounts(status, public, q)
 	if err != nil {
 		fail(w, 500, err.Error())

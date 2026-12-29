@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -926,4 +927,14 @@ func (s *Store) PruneOldJobs(keep int) (int64, error) {
 		return 0, err
 	}
 	return res.RowsAffected()
+}
+
+// BackupTo writes a consistent snapshot of the whole database to path using
+// VACUUM INTO. Existing files are left alone.
+func (s *Store) BackupTo(path string) error {
+	if _, err := os.Stat(path); err == nil {
+		return nil
+	}
+	_, err := s.db.Exec(`VACUUM INTO ?`, path)
+	return err
 }

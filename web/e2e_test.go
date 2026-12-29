@@ -1190,7 +1190,10 @@ func TestAdminDeleteAccounts(t *testing.T) {
 	if claimedEmail == testEmail {
 		remaining = testEmail2
 	}
-	filtered := a.mustOK("DELETE", "/admin/accounts?q="+remaining, nil, "")
+	if code, _ := a.do("DELETE", "/admin/accounts?q="+remaining, nil, ""); code != 400 {
+		t.Fatalf("filtered bulk delete without confirm should be rejected, got %d", code)
+	}
+	filtered := a.mustOK("DELETE", "/admin/accounts?confirm=yes&q="+remaining, nil, "")
 	if filtered["deleted"].(float64) != 1 {
 		t.Fatalf("expected filtered delete of 1, got %v", filtered)
 	}
@@ -1205,7 +1208,10 @@ func TestAdminDeleteAccounts(t *testing.T) {
 	if st := a.waitIdle(20 * time.Second); st["valid_count"].(float64) != 2 {
 		t.Fatalf("expected 2 valid after re-check, got %v", st)
 	}
-	all := a.mustOK("DELETE", "/admin/accounts", nil, "")
+	if code, _ := a.do("DELETE", "/admin/accounts", nil, ""); code != 400 {
+		t.Fatalf("unfiltered bulk delete without confirm=DELETE should be rejected, got %d", code)
+	}
+	all := a.mustOK("DELETE", "/admin/accounts?confirm=DELETE", nil, "")
 	if all["deleted"].(float64) != 2 {
 		t.Fatalf("expected delete-all of 2, got %v", all)
 	}
@@ -1264,7 +1270,7 @@ func TestAutoPublishAndBulkPublish(t *testing.T) {
 
 	// Auto-publish back on → new valid results are public straight away.
 	a.mustOK("PATCH", "/admin/settings", map[string]any{"auto_publish": true}, "")
-	a.mustOK("DELETE", "/admin/accounts", nil, "")
+	a.mustOK("DELETE", "/admin/accounts?confirm=DELETE", nil, "")
 	a.mustOK("POST", "/start_check", map[string]string{"combo": testEmail + ":" + testPass}, "")
 	if st := a.waitIdle(20 * time.Second); st["valid_count"].(float64) != 1 {
 		t.Fatalf("expected 1 valid, got %v", st)

@@ -127,6 +127,7 @@ func main() {
 	}
 
 	go func() {
+		backupDB(st, dbPath) // snapshot on startup
 		t := time.NewTicker(time.Minute)
 		defer t.Stop()
 		tick := 0
@@ -141,6 +142,9 @@ func main() {
 			}
 			if tick%60 == 0 {
 				_, _ = st.PruneOldJobs(200)
+			}
+			if tick%360 == 0 {
+				backupDB(st, dbPath)
 			}
 		}
 	}()
@@ -159,4 +163,34 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = httpSrv.Shutdown(ctx)
+}
+
+// backupDB snapshots the database into <db dir>/backups on startup and every
+// 6 hours, keeping the newest 12 snapshots.
+func backupDB(st *store.Store, dbPath string) {
+	dir := filepath.Join(filepath.Dir(dbPath), "backups")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		log.Printf("backup: mkdir: %v", err)
+		return
+	}
+	name := "mapriv-" + time.Now().UTC().Format("20060102-150405") + ".db"
+	if err := st.BackupTo(filepath.Join(dir, name)); err != nil {
+		log.Printf("backup failed: %v", err)
+		return
+	}
+	entries, err := os.ReadDir(dir) // sorted by filename
+	if err != nil {
+		return
+	}
+	var snaps []string
+	for _, e := range entries {
+		n := e.Name()
+		if strings.HasPrefix(n, "mapriv-2") && strings.HasSuffix(n, ".db") {
+			snaps = append(snaps, n)
+		}
+	}
+	for len(snaps) > 12 {
+		_ = os.Remove(filepath.Join(dir, snaps[0]))
+		snaps = snaps[1:]
+	}
 }

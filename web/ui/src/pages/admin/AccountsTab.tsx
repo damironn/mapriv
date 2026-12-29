@@ -160,12 +160,20 @@ export default function AccountsTab({ onOpenInbox }: { onOpenInbox: (email: stri
 
   const deleteAll = async () => {
     const filtered = filterParams !== '';
-    const msg = filtered
-      ? 'Delete every account matching the current filter? This cannot be undone.'
-      : 'Delete ALL accounts in the database? This cannot be undone.';
-    if (!window.confirm(msg)) return;
+    let guard = 'confirm=yes';
+    if (filtered) {
+      if (!window.confirm('Delete every account matching the current filter? This cannot be undone.')) return;
+    } else {
+      const typed = window.prompt(`This deletes ALL ${total} accounts in the database. Type DELETE to continue.`);
+      if (typed !== 'DELETE') {
+        if (typed !== null) toast('Delete all cancelled: type DELETE to confirm', 'err');
+        return;
+      }
+      guard = 'confirm=DELETE';
+    }
     try {
-      const d = await api<{ deleted: number }>('/admin/accounts' + filterParams, { method: 'DELETE' });
+      const sep = filterParams ? '&' : '?';
+      const d = await api<{ deleted: number }>(`/admin/accounts${filterParams}${sep}${guard}`, { method: 'DELETE' });
       toast(`${d.deleted} accounts deleted`, 'ok');
       setPage(1);
       if (page === 1) void load(1, filters);
