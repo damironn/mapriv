@@ -157,7 +157,44 @@ export default function CheckerTab({ onOpenInbox }: { onOpenInbox: (email: strin
         </div>
       </div>
 
-      <div className={tableWrapCls}>
+      <div className="md:hidden flex flex-col gap-2">
+        {rows.length === 0 ? (
+          <Empty>No valid results yet.</Empty>
+        ) : (
+          rows.map((r) => (
+            <div key={r.id || r.email} className="rounded-xl border border-line bg-panel p-3">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="font-mono text-[12.5px] break-all">{r.email}</div>
+                  <div className="font-mono text-[11.5px] text-dim break-all mt-0.5">{r.password}</div>
+                </div>
+                <label className="flex items-center gap-1 text-[11px] text-dim shrink-0">
+                  public
+                  <input
+                    type="checkbox"
+                    checked={r.is_public}
+                    disabled={!r.id}
+                    onChange={(e) => togglePublish(r.id, e.target.checked)}
+                  />
+                </label>
+              </div>
+              <div className="mt-1.5 text-[11.5px] text-dim break-all">
+                {r.server} · inbox {r.message_count}
+                {r.keyword_found ? ` · keyword ${r.total_keyword}` : ''}
+              </div>
+              <button
+                type="button"
+                className={cn(btn('default', 'sm'), 'w-full mt-2.5')}
+                onClick={() => onOpenInbox(r.email, r.password)}
+              >
+                <Inbox size={13} /> Inbox
+              </button>
+            </div>
+          ))
+        )}
+      </div>
+
+      <div className={cn('hidden md:block', tableWrapCls)}>
         <table className="w-full border-collapse text-[12.5px]">
           <thead>
             <tr>

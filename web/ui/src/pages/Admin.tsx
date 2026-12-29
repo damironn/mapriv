@@ -106,7 +106,7 @@ export default function Admin() {
             </a>
             {user && (
               <>
-                <span className="text-xs text-dim">
+                <span className="hidden sm:inline text-xs text-dim">
                   {user.username}
                   {user.role === 'admin' ? ' · admin' : ''}
                 </span>
@@ -122,7 +122,7 @@ export default function Admin() {
       {booting ? (
         <Empty>Loading...</Empty>
       ) : !user ? (
-        <div className="flex items-center justify-center min-h-[calc(100vh-160px)] p-5">
+        <div className="flex items-center justify-center min-h-[calc(100vh-160px)] p-4 sm:p-5">
           <form onSubmit={submitLogin} className={cn(cardCls, 'w-full max-w-[380px] p-4 flex flex-col gap-3')}>
             <div>
               <h1 className="text-[22px] font-bold">Admin sign in</h1>
@@ -157,14 +157,14 @@ export default function Admin() {
         </div>
       ) : (
         <>
-          <nav className="flex gap-1 px-5 border-b border-line bg-bg/60 overflow-x-auto sticky top-[49px] z-10 backdrop-blur-md">
+          <nav className="flex flex-wrap gap-x-1 px-2 sm:px-5 border-b border-line bg-bg/60 sticky top-[48px] sm:top-[49px] z-10 backdrop-blur-md">
             {TABS.map(([key, label]) => (
               <button
                 key={key}
                 type="button"
                 onClick={() => setTab(key)}
                 className={cn(
-                  'px-3.5 py-3 bg-transparent border-0 border-b-2 text-[13px] font-semibold cursor-pointer whitespace-nowrap',
+                  'px-2.5 sm:px-3.5 py-2.5 sm:py-3 bg-transparent border-0 border-b-2 text-[12.5px] sm:text-[13px] font-semibold cursor-pointer whitespace-nowrap',
                   tab === key ? 'text-ink border-accent' : 'text-muted border-transparent hover:text-ink',
                 )}
               >
@@ -173,7 +173,7 @@ export default function Admin() {
             ))}
           </nav>
 
-          <main className="max-w-[1200px] mx-auto px-5 pt-2 pb-16">
+          <main className="max-w-[1200px] mx-auto px-3.5 sm:px-5 pt-2 pb-16">
             {tab === 'checker' && <CheckerTab onOpenInbox={openInbox} />}
             {tab === 'accounts' && <AccountsTab onOpenInbox={openInbox} />}
             {tab === 'mailbox' && <MailboxTab loginRequest={loginReq} />}

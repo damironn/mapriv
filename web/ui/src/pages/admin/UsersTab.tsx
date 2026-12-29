@@ -155,7 +155,55 @@ export default function UsersTab() {
         <span className="text-xs text-dim">{total} users</span>
       </div>
 
-      <div className={tableWrapCls}>
+      <div className="md:hidden flex flex-col gap-2">
+        {users.length === 0 ? (
+          <Empty>No users.</Empty>
+        ) : (
+          users.map((u) => (
+            <div key={u.id} className="rounded-xl border border-line bg-panel p-3">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="font-mono text-[12.5px] break-all">{u.username}</div>
+                  <div className="text-[11.5px] text-dim mt-0.5 break-all">
+                    {u.name || '-'} · quota {u.unlimited ? '∞' : `${u.quota_used_today}/${u.daily_quota}`}
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <span
+                    className={cn(
+                      'inline-flex px-2 py-0.5 rounded-full border text-[11px] font-bold uppercase',
+                      u.role === 'admin'
+                        ? 'border-accent/25 bg-accent/15 text-accent2'
+                        : 'border-line2 bg-white/5 text-muted',
+                    )}
+                  >
+                    {u.role}
+                  </span>
+                  <span
+                    className={cn(
+                      'inline-flex px-2 py-0.5 rounded-full border text-[11px] font-bold uppercase',
+                      u.is_active ? 'border-ok/30 bg-ok/10 text-ok' : 'border-bad/30 bg-bad/10 text-bad',
+                    )}
+                  >
+                    {u.is_active ? 'active' : 'suspended'}
+                  </span>
+                </div>
+              </div>
+              <div className="mt-1.5 text-[11.5px] text-dim">Last login {fmtDate(u.last_login_at)}</div>
+              <div className="grid grid-cols-2 gap-1.5 mt-2.5">
+                <button type="button" className={cn(btn('default', 'sm'), 'w-full')} onClick={() => editUser(u)}>
+                  <Pencil size={12} /> Edit
+                </button>
+                <button type="button" className={cn(btn('danger', 'sm'), 'w-full')} onClick={() => deleteUser(u)}>
+                  <Trash2 size={12} /> Delete
+                </button>
+              </div>
+            </div>
+          ))
+        )}
+      </div>
+
+      <div className={cn('hidden md:block', tableWrapCls)}>
         <table className="w-full border-collapse text-[12.5px]">
           <thead>
             <tr>

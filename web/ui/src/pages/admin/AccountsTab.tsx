@@ -209,7 +209,66 @@ export default function AccountsTab({ onOpenInbox }: { onOpenInbox: (email: stri
         <span className="text-xs text-dim">{total} accounts</span>
       </div>
 
-      <div className={cn(tableWrapCls, loading && 'opacity-70')}>
+      {/* Mobile cards */}
+      <div className={cn('md:hidden flex flex-col gap-2', loading && 'opacity-70')}>
+        {accounts.length === 0 ? (
+          <Empty>No accounts stored yet.</Empty>
+        ) : (
+          accounts.map((a) => (
+            <div key={a.id} className="rounded-xl border border-line bg-panel p-3">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="font-mono text-[12.5px] break-all">{a.email}</div>
+                  <div className="font-mono text-[11.5px] text-dim break-all mt-0.5">{a.password}</div>
+                </div>
+                <input
+                  type="checkbox"
+                  className="mt-1 shrink-0"
+                  checked={a.is_public}
+                  disabled={a.status !== 'valid'}
+                  onChange={(e) => togglePublic(a, e.target.checked)}
+                />
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 mt-2">
+                <span
+                  className={cn(
+                    'inline-flex px-2 py-0.5 rounded-full border text-[11px] font-bold uppercase',
+                    a.status === 'valid' ? 'border-ok/30 bg-ok/10 text-ok' : 'border-bad/30 bg-bad/10 text-bad',
+                  )}
+                >
+                  {a.status}
+                </span>
+                {a.in_use && (
+                  <span className="inline-flex px-2 py-0.5 rounded-full border border-warn/30 bg-warn/10 text-warn text-[11px] font-bold uppercase">
+                    in use
+                  </span>
+                )}
+                {a.retired && (
+                  <span className="inline-flex px-2 py-0.5 rounded-full border border-line2 bg-white/5 text-muted text-[11px] font-bold uppercase">
+                    retired
+                  </span>
+                )}
+              </div>
+              <div className="mt-1.5 text-[11.5px] text-dim break-all">
+                {a.server} · inbox {a.message_count} · {fmtDate(a.last_checked_at)}
+              </div>
+              <div className="grid grid-cols-3 gap-1.5 mt-2.5">
+                <button type="button" className={cn(btn('ghost', 'sm'), 'w-full')} onClick={() => openLinkModal(a)}>
+                  <Link2 size={13} /> Link
+                </button>
+                <button type="button" className={cn(btn('default', 'sm'), 'w-full')} onClick={() => onOpenInbox(a.email, a.password)}>
+                  <Inbox size={13} /> Inbox
+                </button>
+                <button type="button" className={cn(btn('danger', 'sm'), 'w-full')} onClick={() => deleteOne(a)}>
+                  Delete
+                </button>
+              </div>
+            </div>
+          ))
+        )}
+      </div>
+
+      <div className={cn('hidden md:block', tableWrapCls, loading && 'opacity-70')}>
         <table className="w-full border-collapse text-[12.5px]">
           <thead>
             <tr>

@@ -121,7 +121,7 @@ function Endpoint({
             <ChevronRight size={13} className="transition-transform group-open:rotate-90" />
             Example response
           </summary>
-          <pre className="mt-2 rounded-lg border border-line bg-[#0b0e14] px-3.5 py-3 overflow-x-auto font-mono text-[11.5px] leading-relaxed text-[#cfd6e6]">
+          <pre className="mt-2 rounded-lg border border-line bg-[#0b0e14] px-3 sm:px-3.5 py-3 overflow-x-auto font-mono text-[11px] sm:text-[11.5px] leading-relaxed text-[#cfd6e6]">
             {response}
           </pre>
         </details>
@@ -166,7 +166,7 @@ export default function DocsPage() {
         }
       />
 
-      <div className="max-w-[1120px] mx-auto px-5 pt-6 pb-24 grid grid-cols-[210px_minmax(0,1fr)] gap-8 max-[900px]:grid-cols-1">
+      <div className="max-w-[1120px] mx-auto px-3.5 sm:px-5 pt-6 pb-24 grid grid-cols-[210px_minmax(0,1fr)] gap-6 sm:gap-8 max-[900px]:grid-cols-1">
         <aside className="sticky top-[72px] self-start max-h-[calc(100vh-96px)] overflow-y-auto max-[900px]:static max-[900px]:border-b max-[900px]:border-line max-[900px]:pb-3">
           <nav className="flex flex-col gap-0.5 max-[900px]:flex-row max-[900px]:flex-wrap max-[900px]:gap-1.5">
             {NAV_GROUPS.map((g) => (

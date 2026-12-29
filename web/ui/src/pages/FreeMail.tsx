@@ -371,9 +371,9 @@ export default function FreeMail() {
         }
       />
 
-      <main className="max-w-[860px] mx-auto px-5 pt-6 pb-16">
+      <main className="max-w-[860px] mx-auto px-3.5 sm:px-5 pt-5 sm:pt-6 pb-16">
         {/* Address card */}
-        <section className={cn(cardCls, 'px-5 py-4 mb-3.5')}>
+        <section className={cn(cardCls, 'px-4 sm:px-5 py-4 mb-3.5')}>
           <div className="flex items-start justify-between gap-3.5 flex-wrap">
             <div className="min-w-0">
               <div className="text-[11px] uppercase tracking-wider text-dim font-bold mb-1">Email address</div>
@@ -385,10 +385,10 @@ export default function FreeMail() {
                     : 'Getting an address...'}
               </div>
             </div>
-            <div className="flex items-center gap-2 flex-wrap">
+            <div className="grid grid-cols-2 gap-2 w-full sm:w-auto sm:flex sm:items-center sm:flex-wrap">
               <button
                 type="button"
-                className={btn()}
+                className={cn(btn(), 'w-full sm:w-auto')}
                 disabled={addrState !== 'ready'}
                 onClick={async () => {
                   if (!session) return;
@@ -398,15 +398,15 @@ export default function FreeMail() {
               >
                 <Copy size={14} /> Copy
               </button>
-              <button type="button" className={btn('ghost')} onClick={copyAccessLink} disabled={addrState !== 'ready'}>
+              <button type="button" className={cn(btn('ghost'), 'w-full sm:w-auto')} onClick={copyAccessLink} disabled={addrState !== 'ready'}>
                 <Link2 size={14} /> Copy link
               </button>
               {owner && (
                 <>
-                  <button type="button" className={btn('primary')} onClick={() => claimNew(true)} disabled={addrState === 'loading'}>
+                  <button type="button" className={cn(btn('primary'), 'w-full sm:w-auto')} onClick={() => claimNew(true)} disabled={addrState === 'loading'}>
                     <Shuffle size={14} /> Change address
                   </button>
-                  <button type="button" className={btn('danger')} onClick={deleteMailbox} disabled={addrState !== 'ready'}>
+                  <button type="button" className={cn(btn('danger'), 'w-full sm:w-auto')} onClick={deleteMailbox} disabled={addrState !== 'ready'}>
                     <Trash2 size={14} /> Delete
                   </button>
                 </>
@@ -434,7 +434,7 @@ export default function FreeMail() {
 
         {/* Inbox card */}
         <section className={cn(cardCls, 'overflow-hidden')}>
-          <div className="flex items-center justify-between gap-3 px-4 py-3 border-b border-line">
+          <div className="flex items-center justify-between gap-2 flex-wrap px-4 py-3 border-b border-line">
             <div className="flex items-center gap-2">
               <h2 className="text-base font-bold">Inbox</h2>
               <span className="inline-flex items-center px-2 py-0.5 rounded-full border border-accent/25 bg-accent/15 text-accent2 text-[11px] font-bold">

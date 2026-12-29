@@ -112,15 +112,15 @@ export function ModalClose({ onClose }: { onClose: () => void }) {
 
 export function Topbar({ badgeText, right }: { badgeText: string; right?: ReactNode }) {
   return (
-    <header className="sticky top-0 z-20 flex items-center justify-between gap-3 px-5 py-3 border-b border-line bg-bg/80 backdrop-blur-md">
-      <a href="/" className="flex items-center gap-2.5 font-extrabold text-[15px] text-ink no-underline">
-        <img src="/static/favicon.svg" alt="" className="w-[26px] h-[26px]" />
+    <header className="sticky top-0 z-20 flex items-center justify-between gap-2 px-3.5 sm:px-5 py-2.5 sm:py-3 border-b border-line bg-bg/80 backdrop-blur-md">
+      <a href="/" className="flex items-center gap-2 sm:gap-2.5 font-extrabold text-[14px] sm:text-[15px] text-ink no-underline min-w-0 shrink-0">
+        <img src="/static/favicon.svg" alt="" className="w-[22px] h-[22px] sm:w-[26px] sm:h-[26px]" />
         <span>Mapriv</span>
-        <span className="inline-flex items-center px-2 py-0.5 rounded-full border border-accent/25 bg-accent/15 text-accent2 text-[11px] font-bold uppercase tracking-wide">
+        <span className="inline-flex items-center px-1.5 sm:px-2 py-0.5 rounded-full border border-accent/25 bg-accent/15 text-accent2 text-[10px] sm:text-[11px] font-bold uppercase tracking-wide">
           {badgeText}
         </span>
       </a>
-      <div className="flex items-center gap-2 flex-wrap">{right}</div>
+      <div className="flex items-center justify-end gap-1.5 sm:gap-2 flex-wrap min-w-0">{right}</div>
     </header>
   );
 }

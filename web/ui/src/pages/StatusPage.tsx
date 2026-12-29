@@ -103,7 +103,7 @@ export default function StatusPage() {
         }
       />
 
-      <main className="max-w-[860px] mx-auto px-5 pt-7 pb-16">
+      <main className="max-w-[860px] mx-auto px-3.5 sm:px-5 pt-7 pb-16">
         <h1 className="text-[28px] font-extrabold tracking-tight">Service status</h1>
         <p className="text-muted text-[13.5px] mt-1">Live numbers from the free mail pool and API.</p>
 
@@ -125,7 +125,7 @@ export default function StatusPage() {
               {ok === null ? 'Checking...' : ok ? 'All systems operational' : 'Degraded: database unreachable'}
             </span>
           </div>
-          <div className="flex items-center gap-4 text-xs text-dim">
+          <div className="flex items-center flex-wrap gap-x-4 gap-y-1 text-xs text-dim mt-1">
             <span>API: {ok === null ? '-' : ok ? 'ok' : 'down'}</span>
             <span>DB: {health?.db || '-'}</span>
             <span>Uptime: {health ? fmtUptime(health.uptime_s) : '-'}</span>
@@ -137,7 +137,7 @@ export default function StatusPage() {
           <div className="flex items-center justify-between text-[13px]">
             <span className="font-semibold">Mailbox pool</span>
             <span className="text-dim">
-              {stats ? `${avail} of ${total} free` : '-'}
+              {stats ? `${avail.toLocaleString()} of ${total.toLocaleString()} free` : '-'}
             </span>
           </div>
           <div className="h-2 rounded-full bg-panel2 overflow-hidden mt-2.5">
@@ -147,7 +147,7 @@ export default function StatusPage() {
             />
           </div>
           <p className="text-xs text-dim mt-2">
-            Leases expire on their own, so the pool refills without manual steps.
+            Mailboxes are single-use: when a lease ends, the mailbox leaves the pool.
           </p>
         </section>
 
