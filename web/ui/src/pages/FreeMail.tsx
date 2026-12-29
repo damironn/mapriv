@@ -12,6 +12,22 @@ const STORE_KEY = 'mapriv_session';
 const OWNER_KEY = 'mapriv_owner';
 const REFRESH_SEC = 10;
 
+// Human countdown: days/hours for long leases, mm:ss for the last hour.
+function fmtLeft(sec: number): string {
+  if (sec >= 86400) {
+    const d = Math.floor(sec / 86400);
+    const h = Math.floor((sec % 86400) / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    return `${d}d ${h}h ${m}m`;
+  }
+  if (sec >= 3600) {
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    return `${h}h ${m}m`;
+  }
+  return `${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`;
+}
+
 export default function FreeMail() {
   const { toast } = useToast();
   const { token: urlToken } = useParams<{ token: string }>();
@@ -366,8 +382,6 @@ export default function FreeMail() {
   };
 
   const expiryLeft = session ? Math.max(0, Math.round((new Date(session.expires_at).getTime() - now) / 1000)) : 0;
-  const mm = String(Math.floor(expiryLeft / 60)).padStart(2, '0');
-  const ss = String(expiryLeft % 60).padStart(2, '0');
   const more = total > messages.length;
 
   return (
@@ -426,7 +440,7 @@ export default function FreeMail() {
           <div className="flex justify-between gap-3 flex-wrap mt-3 pt-2.5 border-t border-line text-xs text-dim">
             <span>
               {session
-                ? `Active ${mm}:${ss}`
+                ? `Active ${fmtLeft(expiryLeft)}`
                 : addrState === 'empty'
                   ? 'Pool is empty. Try again later.'
                   : ''}
