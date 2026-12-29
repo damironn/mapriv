@@ -177,9 +177,9 @@ func (s *Store) CreateAdminLink(accountID int64, ttl time.Duration) (*MailSessio
 		ExpiresAt: expS, Client: "admin", Kind: SessionAdmin, Account: acc}, nil
 }
 
-// GetMailSession loads a session and its account. Public sessions slide forward
-// by ttl on every read when renew=true; admin links keep their fixed expiry.
-func (s *Store) GetMailSession(token string, ttl time.Duration, renew bool) (*MailSession, error) {
+// GetMailSession loads a session and its account. The expiry is fixed when the
+// session is created: reads, refreshes or inbox polling never extend it.
+func (s *Store) GetMailSession(token string) (*MailSession, error) {
 	if token == "" {
 		return nil, nil
 	}
@@ -188,17 +188,16 @@ func (s *Store) GetMailSession(token string, ttl time.Duration, renew bool) (*Ma
 		return nil, err
 	}
 	sess := &MailSession{}
-	var expires string
 	err := s.db.QueryRow(`SELECT token, account_id, created_at, last_used_at, expires_at, client, kind
 		FROM mail_sessions WHERE token=?`, token).
-		Scan(&sess.Token, &sess.AccountID, &sess.CreatedAt, &sess.LastUsedAt, &expires, &sess.Client, &sess.Kind)
+		Scan(&sess.Token, &sess.AccountID, &sess.CreatedAt, &sess.LastUsedAt, &sess.ExpiresAt, &sess.Client, &sess.Kind)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	if t, perr := time.Parse(time.RFC3339, expires); perr == nil && nowT.After(t) {
+	if t, perr := time.Parse(time.RFC3339, sess.ExpiresAt); perr == nil && nowT.After(t) {
 		return nil, nil
 	}
 	acc, err := s.GetAccountByID(sess.AccountID)
@@ -210,21 +209,8 @@ func (s *Store) GetMailSession(token string, ttl time.Duration, renew bool) (*Ma
 	if acc.Status != "valid" || acc.Retired || (sess.Kind != SessionAdmin && !acc.IsPublic) {
 		return nil, nil
 	}
-	if renew && sess.Kind != SessionAdmin {
-		newExp := nowT.Add(ttl).Format(time.RFC3339)
-		if _, err := s.db.Exec(`UPDATE mail_sessions SET last_used_at=?, expires_at=? WHERE token=?`,
-			nowT.Format(time.RFC3339), newExp, token); err != nil {
-			return nil, err
-		}
-		if _, err := s.db.Exec(`UPDATE accounts SET lease_expires_at=? WHERE id=?`, newExp, sess.AccountID); err != nil {
-			return nil, err
-		}
-		sess.LastUsedAt = nowT.Format(time.RFC3339)
-		sess.ExpiresAt = newExp
-		acc.LeaseExpiresAt = newExp
-	} else {
-		sess.ExpiresAt = expires
-	}
+	// last_used_at is bookkeeping only; it never moves expires_at.
+	_, _ = s.db.Exec(`UPDATE mail_sessions SET last_used_at=? WHERE token=?`, nowT.Format(time.RFC3339), token)
 	sess.Account = acc
 	return sess, nil
 }

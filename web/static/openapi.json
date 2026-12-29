@@ -3,7 +3,7 @@
   "info": {
     "title": "Mapriv Free Mail API",
     "version": "1.3.0",
-    "description": "Klaim mailbox publik hasil checker (lease eksklusif per sesi), baca pesan, tunggu email masuk (long-poll), dan ambil OTP / link verifikasi. Semua data mailbox berasal dari akun valid yang otomatis dipublikasikan."
+    "description": "Klaim mailbox publik hasil checker (lease eksklusif per sesi, sekali pakai), baca pesan, tunggu email masuk (long-poll), dan ambil OTP / link verifikasi. Semua data mailbox berasal dari akun valid yang otomatis dipublikasikan."
   },
   "servers": [
     {
@@ -92,7 +92,7 @@
         "tags": [
           "Session"
         ],
-        "summary": "Info sesi (sliding renewal)",
+        "summary": "Info sesi (expiry tetap)",
         "parameters": [
           {
             "$ref": "#/components/parameters/Token"
@@ -120,7 +120,7 @@
             }
           }
         },
-        "description": "Session info + sliding renewal. The token is also the access URL handle: /m/{token}."
+        "description": "Info sesi + akun. Expiry ditetapkan saat klaim dan tidak diperpanjang oleh refresh/polling. Token juga merupakan handle URL akses: /m/{token}."
       }
     },
     "/api/public/session/{token}/messages": {

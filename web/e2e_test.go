@@ -1662,3 +1662,33 @@ func TestAdminAccessLinkAndSingleUsePool(t *testing.T) {
 		t.Fatalf("expired admin link must keep + unlock the mailbox, got %v (%v)", kept, err)
 	}
 }
+
+func TestSessionExpiryIsFixed(t *testing.T) {
+	a, host, port := newApp(t)
+	acc := &store.Account{
+		Email: testEmail, Password: testPass, Server: fmt.Sprintf("%s:%d", host, port),
+		Host: host, Port: port, Status: "valid", IsPublic: true,
+	}
+	if _, err := a.store.UpsertAccount(acc); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	jar, _ := cookiejar.New(nil)
+	anon := &app{t: t, srv: a.srv, store: a.store, mgr: a.mgr, client: &http.Client{Jar: jar, Timeout: 30 * time.Second}}
+	s1 := anon.mustOK("POST", "/api/public/session", nil, "")
+	tok, _ := s1["token"].(string)
+	e1 := s1["expires_in"].(float64)
+	if e1 > 600 || e1 < 590 {
+		t.Fatalf("expected ~600s lease, got %v", e1)
+	}
+	time.Sleep(1200 * time.Millisecond)
+	info := anon.mustOK("GET", "/api/public/session/"+tok, nil, "")
+	e2 := info["expires_in"].(float64)
+	if e2 >= e1 {
+		t.Fatalf("session info must not extend the lease: first %v, after 1.2s %v", e1, e2)
+	}
+	anon.mustOK("GET", "/api/public/session/"+tok+"/messages", nil, "")
+	info2 := anon.mustOK("GET", "/api/public/session/"+tok, nil, "")
+	if e3 := info2["expires_in"].(float64); e3 > e2 {
+		t.Fatalf("inbox read must not extend the lease: %v -> %v", e2, e3)
+	}
+}

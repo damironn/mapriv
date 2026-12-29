@@ -241,8 +241,9 @@ export default function DocsPage() {
                 reopens the same mailbox while the lease is still active.
               </li>
               <li>
-                TTL sliding <code className="font-mono text-[12px] bg-white/5 px-1.5 py-0.5 rounded text-ink">public_session_minutes</code>{' '}
-                (default 10): every call extends the lease. An expired token returns 404.
+                Fixed TTL <code className="font-mono text-[12px] bg-white/5 px-1.5 py-0.5 rounded text-ink">public_session_minutes</code>{' '}
+                (default 10): counted from the claim. Refreshing or polling never extends it; once it runs out the
+                token returns 404 and the public mailbox is deleted.
               </li>
             </ul>
           </section>

@@ -148,9 +148,9 @@ func (s *Server) handlePublicSessionCreate(w http.ResponseWriter, r *http.Reques
 	ok(w, s.sessionPayload(sess, avail))
 }
 
-// GET /api/public/session/{token} — session info + sliding renewal.
+// GET /api/public/session/{token} — session info (fixed expiry).
 func (s *Server) handlePublicSessionInfo(w http.ResponseWriter, r *http.Request) {
-	sess, err := s.st.GetMailSession(r.PathValue("token"), s.publicTTL(), true)
+	sess, err := s.st.GetMailSession(r.PathValue("token"))
 	if err != nil {
 		fail(w, 500, err.Error())
 		return
@@ -165,7 +165,7 @@ func (s *Server) handlePublicSessionInfo(w http.ResponseWriter, r *http.Request)
 
 // GET /api/public/session/{token}/messages — inbox envelopes for this session.
 func (s *Server) handlePublicSessionMessages(w http.ResponseWriter, r *http.Request) {
-	sess, err := s.st.GetMailSession(r.PathValue("token"), s.publicTTL(), true)
+	sess, err := s.st.GetMailSession(r.PathValue("token"))
 	if err != nil {
 		fail(w, 500, err.Error())
 		return
@@ -200,7 +200,7 @@ func (s *Server) handlePublicSessionMessages(w http.ResponseWriter, r *http.Requ
 
 // GET /api/public/session/{token}/message/{uid} — full message body.
 func (s *Server) handlePublicSessionMessage(w http.ResponseWriter, r *http.Request) {
-	sess, err := s.st.GetMailSession(r.PathValue("token"), s.publicTTL(), true)
+	sess, err := s.st.GetMailSession(r.PathValue("token"))
 	if err != nil {
 		fail(w, 500, err.Error())
 		return
@@ -225,7 +225,7 @@ func (s *Server) handlePublicSessionMessage(w http.ResponseWriter, r *http.Reque
 
 // GET /api/public/session/{token}/otp?q=&after= — newest message + extracted OTP/links.
 func (s *Server) handlePublicSessionOTP(w http.ResponseWriter, r *http.Request) {
-	sess, err := s.st.GetMailSession(r.PathValue("token"), s.publicTTL(), true)
+	sess, err := s.st.GetMailSession(r.PathValue("token"))
 	if err != nil {
 		fail(w, 500, err.Error())
 		return
@@ -266,7 +266,7 @@ func (s *Server) handlePublicSessionWait(w http.ResponseWriter, r *http.Request)
 	deadline := time.Now().Add(time.Duration(timeout) * time.Second)
 
 	for {
-		sess, err := s.st.GetMailSession(r.PathValue("token"), s.publicTTL(), true)
+		sess, err := s.st.GetMailSession(r.PathValue("token"))
 		if err != nil {
 			fail(w, 500, err.Error())
 			return
@@ -438,7 +438,7 @@ func (s *Server) handlePublicSessionEvents(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	token := r.PathValue("token")
-	sess, err := s.st.GetMailSession(token, s.publicTTL(), true)
+	sess, err := s.st.GetMailSession(token)
 	if err != nil {
 		fail(w, 500, err.Error())
 		return
@@ -492,7 +492,7 @@ func (s *Server) handlePublicSessionEvents(w http.ResponseWriter, r *http.Reques
 			}
 			flusher.Flush()
 		case <-poll.C:
-			sess, err := s.st.GetMailSession(token, s.publicTTL(), true)
+			sess, err := s.st.GetMailSession(token)
 			if err != nil {
 				return
 			}

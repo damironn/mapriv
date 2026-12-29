@@ -36,7 +36,7 @@ It checks IMAP `email:password` combos, stores the valid mailboxes in SQLite, pu
 
 **Free mail**
 - Exclusive mailbox lease per session: one mailbox cannot be handed to two callers at once.
-- Sliding TTL (`public_session_minutes`, default 10): active sessions keep extending.
+- Fixed TTL (`public_session_minutes`, default 10): counted from the claim. Refreshing the page or polling the API never extends it; when it runs out the public mailbox is deleted.
 - Access URL `/m/<token>`: reopen the same mailbox (bookmark or share it) while its lease is still active.
 - Single-use pool: when a lease ends (expiry, Change address, or **Delete**) the mailbox row is deleted from the database, so it never returns to the free mail pool. **Delete** removes the mailbox and its messages permanently.
 - Live inbox over Server-Sent Events (`hello`, `mail`, `expired`) with a 10 second polling fallback.
@@ -190,7 +190,7 @@ The base URL is whatever host serves the app. The docs page builds every URL fro
 | `GET` | `/api/public/events` | Server-Sent Events stream: pushes the stats payload whenever the pool changes (drives the live counters on `/` and `/status`). |
 | `GET` | `/api/public/mailboxes` | Pool counts only (`total`, `available`, `in_use`). Never lists addresses. |
 | `POST` | `/api/public/session` | Claim a free mailbox. `429` when rate limited, `503` when the pool is empty. |
-| `GET` | `/api/public/session/{token}` | Session info and sliding renewal. |
+| `GET` | `/api/public/session/{token}` | Session info with fixed expiry; the token is also the `/m/<token>` access URL handle. |
 | `GET` | `/api/public/session/{token}/messages?q=&offset=` | Newest messages (max 5 per page) with keyword search. |
 | `GET` | `/api/public/session/{token}/message/{uid}` | Full message plus `otp`, `codes`, `links`. |
 | `GET` | `/api/public/session/{token}/otp?q=&after=` | Newest matching message with extracted OTP/link (single check). |
@@ -222,7 +222,7 @@ Notes:
 
 - There is no API key: the session token returned by `POST /api/public/session` is the capability.
 - One mailbox is tied to one active session; other callers get a different address.
-- The session TTL slides on every call (`public_session_minutes`, default 10).
+- The session TTL is fixed at claim time (`public_session_minutes`, default 10). Reads, polling and page refreshes never extend it.
 - Mailboxes are single-use: when a lease expires, is released or deleted, the account row is removed from the database and the pool shrinks by one.
 - Errors use `{"success":false,"error":"..."}` with HTTP `400`, `404`, `429`, `502` or `503`.
 - SSE endpoints push updates (`stats` for pool counters, `hello`/`mail`/`expired` for a mailbox session). When a proxy buffers `text/event-stream`, the web UI falls back to polling (2s for counters, 10s for the inbox) and the **Live** badge only shows while frames actually arrive.
@@ -260,7 +260,7 @@ Editable in admin → **Settings** (stored in the `settings` table):
 | `mailbox_session_minutes` | int | `30` | `5..1440` | Idle minutes before admin mailbox viewer sessions expire. |
 | `allow_self_register` | bool | `true` | n/a | Allow sign-ups from the login page. |
 | `auto_publish` | bool | `true` | n/a | Publish valid results to the free mail pool automatically. |
-| `public_session_minutes` | int | `10` | `1..1440` | Public mailbox lease TTL (sliding). |
+| `public_session_minutes` | int | `10` | `1..1440` | Public mailbox lease TTL in minutes (fixed from claim). |
 | `public_claim_per_minute` | int | `30` | `0..10000` | Claims allowed per IP per minute (`0` = unlimited). |
 
 ---

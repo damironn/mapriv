@@ -40,6 +40,7 @@ export default function FreeMail() {
   const booted = useRef(false);
   const lastLiveRef = useRef(0);
   const lastStatsRef = useRef(0);
+  const expiringRef = useRef(false);
 
   useEffect(() => {
     activeMsgRef.current = activeMsg;
@@ -204,6 +205,15 @@ export default function FreeMail() {
   useEffect(() => {
     const t = window.setInterval(() => {
       setNow(Date.now());
+      // Fixed lease: when the countdown hits zero the server has already deleted
+      // the mailbox, so refresh to switch to a fresh address straight away.
+      const cur = sessionRef.current;
+      if (cur && !expiringRef.current && Date.now() >= new Date(cur.expires_at).getTime()) {
+        expiringRef.current = true;
+        void loadMessages(true).finally(() => {
+          expiringRef.current = false;
+        });
+      }
       setNextRefresh((v) => {
         if (v <= 1) {
           // Poll as a safety net when the SSE stream has not delivered anything
@@ -416,7 +426,7 @@ export default function FreeMail() {
           <div className="flex justify-between gap-3 flex-wrap mt-3 pt-2.5 border-t border-line text-xs text-dim">
             <span>
               {session
-                ? `Active ${mm}:${ss} · auto-extends`
+                ? `Active ${mm}:${ss}`
                 : addrState === 'empty'
                   ? 'Pool is empty. Try again later.'
                   : ''}
