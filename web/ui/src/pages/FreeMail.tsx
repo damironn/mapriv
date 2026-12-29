@@ -9,6 +9,7 @@ import { btn, cardCls, inputCls } from '../lib/ui';
 import { cn, copyText, fmtDate } from '../lib/utils';
 
 const STORE_KEY = 'mapriv_session';
+const OWNER_KEY = 'mapriv_owner';
 const REFRESH_SEC = 10;
 
 export default function FreeMail() {
@@ -29,6 +30,7 @@ export default function FreeMail() {
   const [nextRefresh, setNextRefresh] = useState(REFRESH_SEC);
   const [now, setNow] = useState(Date.now());
   const [live, setLive] = useState(false);
+  const [owner, setOwner] = useState(true);
   const [stats, setStats] = useState<PublicStats | null>(null);
 
   const sessionRef = useRef<PublicSession | null>(null);
@@ -46,12 +48,18 @@ export default function FreeMail() {
     searchRef.current = search;
   }, [search]);
 
-  const applySession = useCallback((s: PublicSession) => {
+  const applySession = useCallback((s: PublicSession, opts?: { owner?: boolean }) => {
+    const mine = opts?.owner !== false;
     sessionRef.current = s;
     setSession(s);
     setAddrState('ready');
+    setOwner(mine);
     try {
       localStorage.setItem(STORE_KEY, s.token);
+      // Marks the tab that claimed this mailbox; other tabs/devices opening the
+      // access URL are read-only viewers (no Change address / Delete buttons).
+      if (mine) sessionStorage.setItem(OWNER_KEY, s.token);
+      else sessionStorage.removeItem(OWNER_KEY);
     } catch {
       /* private mode */
     }
@@ -164,7 +172,15 @@ export default function FreeMail() {
         try {
           const d = await api<PublicSession>(`/api/public/session/${candidate}`);
           if (cancelled) return;
-          applySession(d);
+          let mine = true;
+          if (urlToken) {
+            try {
+              mine = sessionStorage.getItem(OWNER_KEY) === urlToken;
+            } catch {
+              mine = false;
+            }
+          }
+          applySession(d, { owner: mine });
           await loadMessages(true);
           return;
         } catch {
@@ -385,12 +401,16 @@ export default function FreeMail() {
               <button type="button" className={btn('ghost')} onClick={copyAccessLink} disabled={addrState !== 'ready'}>
                 <Link2 size={14} /> Copy link
               </button>
-              <button type="button" className={btn('primary')} onClick={() => claimNew(true)} disabled={addrState === 'loading'}>
-                <Shuffle size={14} /> Change address
-              </button>
-              <button type="button" className={btn('danger')} onClick={deleteMailbox} disabled={addrState !== 'ready'}>
-                <Trash2 size={14} /> Delete
-              </button>
+              {owner && (
+                <>
+                  <button type="button" className={btn('primary')} onClick={() => claimNew(true)} disabled={addrState === 'loading'}>
+                    <Shuffle size={14} /> Change address
+                  </button>
+                  <button type="button" className={btn('danger')} onClick={deleteMailbox} disabled={addrState !== 'ready'}>
+                    <Trash2 size={14} /> Delete
+                  </button>
+                </>
+              )}
             </div>
           </div>
           <div className="flex justify-between gap-3 flex-wrap mt-3 pt-2.5 border-t border-line text-xs text-dim">
@@ -401,7 +421,14 @@ export default function FreeMail() {
                   ? 'Pool is empty. Try again later.'
                   : ''}
             </span>
-            <span>{session ? `${session.available} addresses left` : ''}</span>
+            <span className="flex items-center gap-2">
+              {session && !owner && (
+                <span className="inline-flex items-center px-2 py-0.5 rounded-full border border-line2 bg-white/5 text-muted text-[11px] font-bold uppercase">
+                  shared link
+                </span>
+              )}
+              {session ? `${session.available} addresses left` : ''}
+            </span>
           </div>
         </section>
 
