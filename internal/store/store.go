@@ -88,7 +88,8 @@ CREATE TABLE IF NOT EXISTS mail_sessions (
   last_used_at TEXT NOT NULL,
   expires_at TEXT NOT NULL,
   client TEXT NOT NULL DEFAULT '',
-  kind TEXT NOT NULL DEFAULT 'public'
+  kind TEXT NOT NULL DEFAULT 'public',
+  only_meta INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_mail_sessions_account ON mail_sessions(account_id);
 CREATE TABLE IF NOT EXISTS imap_cache (
@@ -113,6 +114,12 @@ CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
 
 func now() string { return time.Now().UTC().Format(time.RFC3339) }
 
+// normalizeEmail is the canonical form used for account identity. Duplicate
+// rows that differ only by case or surrounding whitespace are the same mailbox.
+func normalizeEmail(email string) string {
+	return strings.ToLower(strings.TrimSpace(email))
+}
+
 func Open(path string) (*Store, error) {
 	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_txlock=immediate", path)
 	db, err := sql.Open("sqlite", dsn)
@@ -133,7 +140,15 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	st := &Store{db: db}
+	if err := st.ensureEmailUniqueness(); err != nil {
+		db.Close()
+		return nil, err
+	}
 	if err := st.ensureClaimCounter(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := st.ensureUsageMarkers(); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -193,6 +208,11 @@ func migrate(db *sql.DB) error {
 	rows2.Close()
 	if !haveMS["kind"] {
 		if _, err := db.Exec(`ALTER TABLE mail_sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'public'`); err != nil {
+			return err
+		}
+	}
+	if !haveMS["only_meta"] {
+		if _, err := db.Exec(`ALTER TABLE mail_sessions ADD COLUMN only_meta INTEGER NOT NULL DEFAULT 0`); err != nil {
 			return err
 		}
 	}
@@ -663,7 +683,12 @@ func randomSlug() string {
 }
 
 // UpsertAccount records a checker result. Publication state is preserved across re-checks.
+// The email is normalized first, so the same mailbox can never be stored twice.
 func (s *Store) UpsertAccount(a *Account) (int64, error) {
+	a.Email = normalizeEmail(a.Email)
+	if a.Email == "" {
+		return 0, errors.New("email is required")
+	}
 	ts := now()
 	kw := 0
 	if a.KeywordFound {
@@ -717,7 +742,7 @@ func (s *Store) GetAccountByID(id int64) (*Account, error) {
 }
 
 func (s *Store) GetAccountByEmail(email string) (*Account, error) {
-	a, err := scanAccount(s.db.QueryRow(`SELECT `+accountCols+` FROM accounts WHERE email=?`, email))
+	a, err := scanAccount(s.db.QueryRow(`SELECT `+accountCols+` FROM accounts WHERE lower(trim(email))=?`, normalizeEmail(email)))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -785,43 +810,85 @@ func accountFilter(status, public, q string) (string, []any) {
 	return strings.Join(where, " AND "), args
 }
 
-// DeleteAccount removes one stored account and any public session pointing at it.
+// DeleteAccount removes one stored account and any session pointing at it.
 func (s *Store) DeleteAccount(id int64) error {
-	if _, err := s.db.Exec(`DELETE FROM mail_sessions WHERE account_id=?`, id); err != nil {
+	tx, err := s.db.Begin()
+	if err != nil {
 		return err
 	}
-	_, err := s.db.Exec(`DELETE FROM accounts WHERE id=?`, id)
-	return err
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM mail_sessions WHERE account_id=?`, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM accounts WHERE id=?`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // DeleteAccounts removes every account matching the list filters (empty = all)
 // together with their sessions; returns the number of accounts deleted.
 func (s *Store) DeleteAccounts(status, public, q string) (int64, error) {
 	cond, args := accountFilter(status, public, q)
-	if _, err := s.db.Exec(`DELETE FROM mail_sessions WHERE account_id IN
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM mail_sessions WHERE account_id IN
 		(SELECT id FROM accounts WHERE `+cond+`)`, args...); err != nil {
 		return 0, err
 	}
-	res, err := s.db.Exec(`DELETE FROM accounts WHERE `+cond, args...)
+	res, err := tx.Exec(`DELETE FROM accounts WHERE `+cond, args...)
 	if err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
-// SetAccountsPublic sets is_public on every account matching the list filters
-// (empty filters = all accounts) and returns rows touched.
-func (s *Store) SetAccountsPublic(status, public, q string, value bool) (int64, error) {
+// SetAccountsPublic updates is_public on accounts matching the list filters.
+// Publishing (value=true) only touches valid, never-used, idle accounts:
+// accounts already used (use_count>0), currently leased/in use, retired or
+// non-valid are skipped so used mailboxes can never leak into the free pool.
+// Unpublishing (value=false) applies to every matching row. skipped is the
+// number of matching unpublished rows left untouched because they are not
+// eligible to publish.
+func (s *Store) SetAccountsPublic(status, public, q string, value bool) (updated, skipped int64, err error) {
 	cond, args := accountFilter(status, public, q)
-	v := 0
-	if value {
-		v = 1
+	if !value {
+		res, err := s.db.Exec(`UPDATE accounts SET is_public=0 WHERE `+cond, args...)
+		if err != nil {
+			return 0, 0, err
+		}
+		n, _ := res.RowsAffected()
+		return n, 0, nil
 	}
-	res, err := s.db.Exec(`UPDATE accounts SET is_public=? WHERE `+cond, append([]any{v}, args...)...)
+	const eligible = `status='valid' AND retired=0 AND use_count=0 AND in_use=0`
+	tx, err := s.db.Begin()
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	return res.RowsAffected()
+	defer tx.Rollback()
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM accounts WHERE `+cond+` AND is_public=0 AND NOT (`+eligible+`)`,
+		args...).Scan(&skipped); err != nil {
+		return 0, 0, err
+	}
+	res, err := tx.Exec(`UPDATE accounts SET is_public=1 WHERE `+cond+` AND `+eligible, args...)
+	if err != nil {
+		return 0, 0, err
+	}
+	updated, _ = res.RowsAffected()
+	if err := tx.Commit(); err != nil {
+		return 0, 0, err
+	}
+	return updated, skipped, nil
 }
 
 func (s *Store) ListAccounts(status, public, q string, page, perPage int) ([]Account, int, error) {
@@ -913,6 +980,31 @@ func (s *Store) DedupeAccounts() (int64, error) {
 		_, _ = s.db.Exec(`DELETE FROM mail_sessions WHERE account_id NOT IN (SELECT id FROM accounts)`)
 	}
 	return n, nil
+}
+
+// ensureEmailUniqueness upgrades an existing database in place: duplicate rows
+// (case/whitespace variants) are collapsed, stored emails are canonicalized to
+// lowercase/trimmed, and a unique expression index blocks new duplicates even
+// if a caller bypasses UpsertAccount.
+func (s *Store) ensureEmailUniqueness() error {
+	if _, err := s.DedupeAccounts(); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(`UPDATE accounts SET email = lower(trim(email)) WHERE email <> lower(trim(email))`); err != nil {
+		return err
+	}
+	_, err := s.db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_email_norm ON accounts(lower(trim(email)))`)
+	return err
+}
+
+// ensureUsageMarkers marks existing leased/session-bound accounts (including
+// admin-linked mailboxes from older builds) as used. Once marked, they cannot
+// be bulk-published or claimed by the public single-use pool even after their
+// lease ends.
+func (s *Store) ensureUsageMarkers() error {
+	_, err := s.db.Exec(`UPDATE accounts SET use_count = 1
+		WHERE use_count = 0 AND (in_use = 1 OR id IN (SELECT account_id FROM mail_sessions))`)
+	return err
 }
 
 // PruneOldJobs keeps only the newest `keep` check jobs (0 = 200) so the job

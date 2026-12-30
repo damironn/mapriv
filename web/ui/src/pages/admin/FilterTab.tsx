@@ -8,12 +8,58 @@ type DedupeMode = 'email' | 'combo' | 'line' | 'none';
 
 const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
 
+// Domains always removed from the combo output while filtering.
+const HARDCODED_DELETE_DOMAINS = [
+  'libero.it',
+  'live.com',
+  'virgilio.it',
+  'telefonica.net',
+  'freenet.de',
+  't-online.de',
+  'tiscali.it',
+  'outlook.com',
+  'msn.com',
+  'hotmail.com',
+  'suddenlink.net',
+  'aliyun.com',
+  'gotoc.cc',
+  'centurylink.net',
+  'windstream.net',
+];
+
+const HARDCODED_DELETE_LABEL = HARDCODED_DELETE_DOMAINS.map((d) => '@' + d).join(', ');
+
+function parseDeleteDomains(extra: string): Set<string> {
+  const domains = new Set<string>(HARDCODED_DELETE_DOMAINS);
+  for (const raw of extra.split(/[,;\r\n]+/)) {
+    let d = raw.trim().toLowerCase().replace(/^@+/, '').replace(/\.+$/, '');
+    if (!d || !/^[a-z0-9.-]+$/.test(d)) continue;
+    domains.add(d);
+  }
+  return domains;
+}
+
+/** Match the sender/account domain exactly or on a subdomain boundary. */
+function isBlockedEmailDomain(email: string, blocked: Set<string>): boolean {
+  const at = email.lastIndexOf('@');
+  if (at < 0 || at === email.length - 1) return false;
+  let host = email.slice(at + 1).toLowerCase();
+  while (host) {
+    if (blocked.has(host)) return true;
+    const dot = host.indexOf('.');
+    if (dot < 0) break;
+    host = host.slice(dot + 1);
+  }
+  return false;
+}
+
 export interface FilterResult {
   output: string;
   inCount: number;
   outCount: number;
   dupCount: number;
   invalidCount: number;
+  deletedCount: number;
 }
 
 /**
@@ -25,13 +71,16 @@ export function filterCombos(
   dedupe: DedupeMode,
   dropInvalid: boolean,
   stripJunk: boolean,
+  extraDeleteDomains = '',
 ): FilterResult {
   const rawLines = input.split(/\r?\n/);
   const seen = new Set<string>();
+  const blocked = parseDeleteDomains(extraDeleteDomains);
   const out: string[] = [];
   let inCount = 0;
   let dupCount = 0;
   let invalidCount = 0;
+  let deletedCount = 0;
 
   for (const rawLine of rawLines) {
     const line = rawLine.trim();
@@ -49,6 +98,10 @@ export function filterCombos(
     }
 
     const email = match[0];
+    if (isBlockedEmailDomain(email, blocked)) {
+      deletedCount++;
+      continue;
+    }
     let rest = line.slice(match.index + email.length).replace(/^[\s:;|,]+/, '');
     if (stripJunk) {
       // keep only the first token after the email: drops captcha answers, tags, notes
@@ -77,7 +130,7 @@ export function filterCombos(
     out.push(combo);
   }
 
-  return { output: out.join('\n'), inCount, outCount: out.length, dupCount, invalidCount };
+  return { output: out.join('\n'), inCount, outCount: out.length, dupCount, invalidCount, deletedCount };
 }
 
 const SAMPLE = `john@example.com:Secret123
@@ -94,8 +147,12 @@ export default function FilterTab() {
   const [dedupe, setDedupe] = useState<DedupeMode>('email');
   const [dropInvalid, setDropInvalid] = useState(true);
   const [stripJunk, setStripJunk] = useState(true);
+  const [deleteDomains, setDeleteDomains] = useState('');
 
-  const result = useMemo(() => filterCombos(input, dedupe, dropInvalid, stripJunk), [input, dedupe, dropInvalid, stripJunk]);
+  const result = useMemo(
+    () => filterCombos(input, dedupe, dropInvalid, stripJunk, deleteDomains),
+    [input, dedupe, dropInvalid, stripJunk, deleteDomains],
+  );
 
   const copyAll = async () => {
     if (!result.output) {
@@ -142,7 +199,21 @@ export default function FilterTab() {
           <input type="checkbox" checked={stripJunk} onChange={(e) => setStripJunk(e.target.checked)} />
           Strip extra tokens (captcha, tags, spaces)
         </label>
+        <label className="flex items-center gap-2 text-[12.5px] text-muted basis-full">
+          Auto delete mail domains:
+          <input
+            className={cn(inputCls, 'flex-1 min-w-[200px] max-w-[620px] py-1.5 text-[12.5px]')}
+            placeholder="@gmail.com, @yahoo.com (pisahkan dengan koma)"
+            value={deleteDomains}
+            onChange={(e) => setDeleteDomains(e.target.value)}
+          />
+        </label>
       </div>
+      <p className="text-[11.5px] text-dim -mt-1.5 mb-3">
+        Hardcoded auto-delete: <span className="font-mono">{HARDCODED_DELETE_LABEL}</span>
+        <br />
+        Extra domains from the field above are also removed (comma separated, subdomains included).
+      </p>
 
       <div className="grid grid-cols-2 max-[900px]:grid-cols-1 gap-3">
         <div className={cn(cardCls, 'overflow-hidden flex flex-col')}>
@@ -164,6 +235,7 @@ export default function FilterTab() {
             <span className="text-[11px] uppercase tracking-wider text-dim font-bold">Output</span>
             <div className="flex items-center gap-2 text-[11.5px] text-dim">
               <span className="text-ok font-semibold">{result.outCount} combos</span>
+              {result.deletedCount > 0 && <span className="text-bad">{result.deletedCount} deleted</span>}
               {result.dupCount > 0 && <span>{result.dupCount} dupes</span>}
               {result.invalidCount > 0 && <span>{result.invalidCount} invalid</span>}
               <button type="button" className={btn('primary', 'sm')} onClick={copyAll} disabled={!result.output}>

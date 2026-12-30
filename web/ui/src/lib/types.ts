@@ -29,6 +29,7 @@ export interface ValidRow {
   error: string;
   is_public: boolean;
   slug: string;
+  saved?: boolean;
   timestamp: string;
 }
 
@@ -151,6 +152,7 @@ export interface PublicSession {
   expires_at: string;
   expires_in: number;
   available: number;
+  only_meta?: boolean;
   endpoints: Record<string, string>;
 }
 

@@ -464,6 +464,11 @@ export default function FreeMail() {
               <span className="inline-flex items-center px-2 py-0.5 rounded-full border border-accent/25 bg-accent/15 text-accent2 text-[11px] font-bold">
                 {total || messages.length}
               </span>
+              {session?.only_meta && (
+                <span className="inline-flex items-center px-2 py-0.5 rounded-full border border-warn/30 bg-warn/10 text-warn text-[10.5px] font-bold uppercase">
+                  Meta only
+                </span>
+              )}
             </div>
             <div className="flex items-center gap-2">
               {live ? (
@@ -482,7 +487,7 @@ export default function FreeMail() {
           <div className="px-3.5 py-2.5 border-b border-line">
             <input
               className={inputCls}
-              placeholder="Search messages..."
+              placeholder={session?.only_meta ? 'Search Meta messages...' : 'Search messages...'}
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               onKeyDown={(e) => {
@@ -494,7 +499,7 @@ export default function FreeMail() {
           {messages.length === 0 ? (
             <Empty>
               <Mail size={22} className="mx-auto mb-2 opacity-60" />
-              No messages yet.
+              {session?.only_meta ? 'No Meta messages yet.' : 'No messages yet.'}
             </Empty>
           ) : (
             <div className="flex flex-col">

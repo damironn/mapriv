@@ -24,7 +24,8 @@ var settingRegistry = map[string]settingMeta{
 	"mailbox_session_minutes": {Type: "int", Min: 5, Max: 1440},
 	"allow_self_register":     {Type: "bool"},
 	"auto_publish":            {Type: "bool"},
-	"public_session_minutes":  {Type: "int", Min: 1, Max: 1440},
+	"public_session_minutes":  {Type: "int", Min: 1, Max: 43200},
+	"public_only_meta":        {Type: "bool"},
 	"public_claim_per_minute": {Type: "int", Min: 0, Max: 10000},
 }
 
@@ -265,7 +266,7 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) settingItems() []map[string]any {
 	order := []string{"default_daily_quota", "max_threads", "mailbox_session_minutes",
-		"allow_self_register", "auto_publish", "public_session_minutes", "public_claim_per_minute"}
+		"allow_self_register", "auto_publish", "public_session_minutes", "public_only_meta", "public_claim_per_minute"}
 	defaults := map[string]any{
 		"default_daily_quota":     s.Env.DefaultDailyQuota,
 		"max_threads":             10,
@@ -273,6 +274,7 @@ func (s *Server) settingItems() []map[string]any {
 		"allow_self_register":     true,
 		"auto_publish":            true,
 		"public_session_minutes":  10,
+		"public_only_meta":        false,
 		"public_claim_per_minute": 30,
 	}
 	items := make([]map[string]any, 0, len(order))
@@ -428,12 +430,14 @@ func (s *Server) handleBulkPatchAccounts(w http.ResponseWriter, r *http.Request)
 	if *req.IsPublic {
 		deduped, _ = s.st.DedupeAccounts()
 	}
-	n, err := s.st.SetAccountsPublic(status, public, q, *req.IsPublic)
+	n, skipped, err := s.st.SetAccountsPublic(status, public, q, *req.IsPublic)
 	if err != nil {
 		fail(w, 500, err.Error())
 		return
 	}
-	ok(w, map[string]any{"updated": n, "is_public": *req.IsPublic, "deduped": deduped})
+	ok(w, map[string]any{
+		"updated": n, "is_public": *req.IsPublic, "deduped": deduped, "skipped": skipped,
+	})
 }
 
 // POST /admin/accounts/{id}/link — create a shareable access link (custom TTL).
@@ -444,7 +448,8 @@ func (s *Server) handleCreateAccountLink(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var req struct {
-		Minutes int `json:"minutes"`
+		Minutes  int  `json:"minutes"`
+		OnlyMeta bool `json:"only_meta"`
 	}
 	_ = readJSON(r, &req)
 	mins := req.Minutes
@@ -454,7 +459,7 @@ func (s *Server) handleCreateAccountLink(w http.ResponseWriter, r *http.Request)
 	if mins > 43200 {
 		mins = 43200
 	}
-	sess, err := s.st.CreateAdminLink(int64(id), time.Duration(mins)*time.Minute)
+	sess, err := s.st.CreateAdminLink(int64(id), time.Duration(mins)*time.Minute, req.OnlyMeta)
 	if errors.Is(err, store.ErrAccountInUse) {
 		fail(w, 409, "Account is currently in use")
 		return
@@ -480,6 +485,7 @@ func (s *Server) handleCreateAccountLink(w http.ResponseWriter, r *http.Request)
 	ok(w, map[string]any{
 		"url": "/m/" + sess.Token, "token": sess.Token, "email": sess.Account.Email,
 		"expires_at": sess.ExpiresAt, "expires_in": expiresIn, "minutes": mins,
+		"only_meta": sess.OnlyMeta,
 	})
 }
 

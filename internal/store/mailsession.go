@@ -35,6 +35,7 @@ type MailSession struct {
 	ExpiresAt  string
 	Client     string
 	Kind       string
+	OnlyMeta   bool
 	Account    *Account
 }
 
@@ -85,6 +86,12 @@ func (s *Store) ClaimAccount(ttl time.Duration, client string) (*Account, *MailS
 		return nil, nil, err
 	}
 	nowS := nowT.Format(time.RFC3339)
+	// Read the global Meta-only mode before opening the transaction: the store
+	// uses a single SQLite connection, so a nested query inside tx would block.
+	onlyMeta := 0
+	if s.GetSettingBool("public_only_meta", false) {
+		onlyMeta = 1
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, nil, err
@@ -108,8 +115,8 @@ func (s *Store) ClaimAccount(ttl time.Duration, client string) (*Account, *MailS
 		return nil, nil, err
 	}
 	token := randomSlug() + randomSlug()
-	if _, err := tx.Exec(`INSERT INTO mail_sessions (token, account_id, created_at, last_used_at, expires_at, client, kind)
-		VALUES (?,?,?,?,?,?,?)`, token, accID, nowS, nowS, expS, client, SessionPublic); err != nil {
+	if _, err := tx.Exec(`INSERT INTO mail_sessions (token, account_id, created_at, last_used_at, expires_at, client, kind, only_meta)
+		VALUES (?,?,?,?,?,?,?,?)`, token, accID, nowS, nowS, expS, client, SessionPublic, onlyMeta); err != nil {
 		return nil, nil, err
 	}
 	if _, err := tx.Exec(claimCounterSQL, nowS); err != nil {
@@ -126,13 +133,15 @@ func (s *Store) ClaimAccount(ttl time.Duration, client string) (*Account, *MailS
 	acc.LeaseExpiresAt = expS
 	acc.LeasedAt = nowS
 	sess := &MailSession{Token: token, AccountID: accID, CreatedAt: nowS, LastUsedAt: nowS,
-		ExpiresAt: expS, Client: client, Kind: SessionPublic, Account: acc}
+		ExpiresAt: expS, Client: client, Kind: SessionPublic, OnlyMeta: onlyMeta != 0, Account: acc}
 	return acc, sess, nil
 }
 
 // CreateAdminLink creates an access link for an account with a custom TTL.
+// When onlyMeta is true the public API only exposes messages whose sender
+// domain belongs to Meta.
 // Returns (nil, nil) when the account does not exist.
-func (s *Store) CreateAdminLink(accountID int64, ttl time.Duration) (*MailSession, error) {
+func (s *Store) CreateAdminLink(accountID int64, ttl time.Duration, onlyMeta bool) (*MailSession, error) {
 	nowT := time.Now().UTC()
 	if err := s.expireLeases(nowT); err != nil {
 		return nil, err
@@ -158,13 +167,17 @@ func (s *Store) CreateAdminLink(accountID int64, ttl time.Duration) (*MailSessio
 		return nil, ErrAccountInUse
 	}
 	expS := nowT.Add(ttl).Format(time.RFC3339)
-	if _, err := tx.Exec(`UPDATE accounts SET in_use=1, leased_at=?, lease_expires_at=? WHERE id=?`,
-		nowS, expS, accountID); err != nil {
+	if _, err := tx.Exec(`UPDATE accounts SET in_use=1, leased_at=?, lease_expires_at=?,
+		use_count=use_count+1 WHERE id=?`, nowS, expS, accountID); err != nil {
 		return nil, err
 	}
 	token := randomSlug() + randomSlug()
-	if _, err := tx.Exec(`INSERT INTO mail_sessions (token, account_id, created_at, last_used_at, expires_at, client, kind)
-		VALUES (?,?,?,?,?,?,?)`, token, accountID, nowS, nowS, expS, "admin", SessionAdmin); err != nil {
+	om := 0
+	if onlyMeta {
+		om = 1
+	}
+	if _, err := tx.Exec(`INSERT INTO mail_sessions (token, account_id, created_at, last_used_at, expires_at, client, kind, only_meta)
+		VALUES (?,?,?,?,?,?,?,?)`, token, accountID, nowS, nowS, expS, "admin", SessionAdmin, om); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -174,7 +187,7 @@ func (s *Store) CreateAdminLink(accountID int64, ttl time.Duration) (*MailSessio
 	acc.LeasedAt = nowS
 	acc.LeaseExpiresAt = expS
 	return &MailSession{Token: token, AccountID: accountID, CreatedAt: nowS, LastUsedAt: nowS,
-		ExpiresAt: expS, Client: "admin", Kind: SessionAdmin, Account: acc}, nil
+		ExpiresAt: expS, Client: "admin", Kind: SessionAdmin, OnlyMeta: onlyMeta, Account: acc}, nil
 }
 
 // GetMailSession loads a session and its account. The expiry is fixed when the
@@ -188,9 +201,10 @@ func (s *Store) GetMailSession(token string) (*MailSession, error) {
 		return nil, err
 	}
 	sess := &MailSession{}
-	err := s.db.QueryRow(`SELECT token, account_id, created_at, last_used_at, expires_at, client, kind
+	var onlyMeta int
+	err := s.db.QueryRow(`SELECT token, account_id, created_at, last_used_at, expires_at, client, kind, only_meta
 		FROM mail_sessions WHERE token=?`, token).
-		Scan(&sess.Token, &sess.AccountID, &sess.CreatedAt, &sess.LastUsedAt, &sess.ExpiresAt, &sess.Client, &sess.Kind)
+		Scan(&sess.Token, &sess.AccountID, &sess.CreatedAt, &sess.LastUsedAt, &sess.ExpiresAt, &sess.Client, &sess.Kind, &onlyMeta)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -199,6 +213,12 @@ func (s *Store) GetMailSession(token string) (*MailSession, error) {
 	}
 	if t, perr := time.Parse(time.RFC3339, sess.ExpiresAt); perr == nil && nowT.After(t) {
 		return nil, nil
+	}
+	sess.OnlyMeta = onlyMeta != 0
+	// The free-mail Meta-only mode is a global admin setting: it applies to
+	// public sessions immediately, while admin links keep their own per-link flag.
+	if sess.Kind != SessionAdmin {
+		sess.OnlyMeta = s.GetSettingBool("public_only_meta", false)
 	}
 	acc, err := s.GetAccountByID(sess.AccountID)
 	if err != nil || acc == nil {

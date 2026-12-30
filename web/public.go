@@ -16,10 +16,63 @@ import (
 // Older mail stays reachable with ?offset=5 (each page is capped at this size).
 const publicPageLimit = 5
 
+// metaSenderDomains is the sender-domain allowlist for access links created
+// with only_meta=true. Matching is exact or on a subdomain boundary, never by
+// display name.
+var metaSenderDomains = []string{
+	"meta.com",
+	"facebook.com",
+	"facebookmail.com",
+	"fb.com",
+	"instagram.com",
+	"whatsapp.com",
+}
+
+func senderDomain(addr string) string {
+	addr = strings.TrimSpace(addr)
+	at := strings.LastIndex(addr, "@")
+	if at < 0 || at == len(addr)-1 {
+		return ""
+	}
+	domain := strings.ToLower(strings.Trim(addr[at+1:], "<> ."))
+	if domain == "" || strings.ContainsAny(domain, " \t\r\n") {
+		return ""
+	}
+	return domain
+}
+
+func isMetaSender(addr string) bool {
+	domain := senderDomain(addr)
+	if domain == "" {
+		return false
+	}
+	for _, allowed := range metaSenderDomains {
+		if domain == allowed || strings.HasSuffix(domain, "."+allowed) {
+			return true
+		}
+	}
+	return false
+}
+
+// listSessionMessages applies the access link's sender filter (when enabled)
+// before paging, so total/offset/search only ever see allowed messages.
+func (s *Server) listSessionMessages(sess *store.MailSession, limit, offset int, query string) (map[string]any, error) {
+	creds := s.credsForAccount(sess.Account)
+	if sess.OnlyMeta {
+		return imapx.ListMessagesFiltered(creds, "INBOX", limit, offset, query, isMetaSender)
+	}
+	return imapx.ListMessages(creds, "INBOX", limit, offset, query)
+}
+
+const maxPublicTTLMinutes = 43200 // 30 days, same ceiling as admin access links
+
 func (s *Server) publicTTL() time.Duration {
 	mins := s.st.GetSettingInt("public_session_minutes", 10)
 	if mins < 1 {
 		mins = 10
+	}
+	if mins > maxPublicTTLMinutes {
+		mins = maxPublicTTLMinutes
 	}
 	return time.Duration(mins) * time.Minute
 }
@@ -65,6 +118,7 @@ func (s *Server) sessionPayload(sess *store.MailSession, available int) map[stri
 		"expires_at": sess.ExpiresAt,
 		"expires_in": expiresIn,
 		"available":  available,
+		"only_meta":  sess.OnlyMeta,
 		"endpoints": map[string]any{
 			"info":     base,
 			"messages": base + "/messages",
@@ -95,7 +149,7 @@ func enrichMessage(msg map[string]any) map[string]any {
 // (nil when nothing matches). after=0 accepts any message.
 func (s *Server) latestSessionHit(sess *store.MailSession, q string, after uint32) (map[string]any, error) {
 	creds := s.credsForAccount(sess.Account)
-	res, err := imapx.ListMessages(creds, "INBOX", publicPageLimit, 0, q)
+	res, err := s.listSessionMessages(sess, publicPageLimit, 0, q)
 	if err != nil {
 		return nil, err
 	}
@@ -108,6 +162,12 @@ func (s *Server) latestSessionHit(sess *store.MailSession, q string, after uint3
 		msg, err := imapx.FetchMessage(creds, "INBOX", uid, false)
 		if err != nil {
 			return nil, err
+		}
+		if sess.OnlyMeta {
+			from, _ := msg["from_addr"].(string)
+			if !isMetaSender(from) {
+				continue
+			}
 		}
 		msg["uid"] = uid
 		return enrichMessage(msg), nil
@@ -186,7 +246,7 @@ func (s *Server) handlePublicSessionMessages(w http.ResponseWriter, r *http.Requ
 		offset = 0
 	}
 	query := strings.TrimSpace(r.URL.Query().Get("q"))
-	res, err := imapx.ListMessages(s.credsForAccount(sess.Account), "INBOX", limit, offset, query)
+	res, err := s.listSessionMessages(sess, limit, offset, query)
 	if err != nil {
 		mailboxError(w, err)
 		return
@@ -218,6 +278,13 @@ func (s *Server) handlePublicSessionMessage(w http.ResponseWriter, r *http.Reque
 	if err != nil {
 		mailboxError(w, err)
 		return
+	}
+	if sess.OnlyMeta {
+		from, _ := msg["from_addr"].(string)
+		if !isMetaSender(from) {
+			fail(w, 404, "Message not found")
+			return
+		}
 	}
 	msg["uid"] = uint32(uid)
 	ok(w, map[string]any{"message": enrichMessage(msg)})
@@ -413,7 +480,7 @@ func (s *Server) handlePublicEvents(w http.ResponseWriter, r *http.Request) {
 
 // inboxFingerprint is a cheap "has anything changed" probe: total + newest UID.
 func (s *Server) inboxFingerprint(sess *store.MailSession) (int, uint32, error) {
-	res, err := imapx.ListMessages(s.credsForAccount(sess.Account), "INBOX", 1, 0, "")
+	res, err := s.listSessionMessages(sess, 1, 0, "")
 	if err != nil {
 		return 0, 0, err
 	}

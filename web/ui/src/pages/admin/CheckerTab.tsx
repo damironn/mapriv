@@ -11,6 +11,8 @@ export default function CheckerTab({ onOpenInbox }: { onOpenInbox: (email: strin
   const [status, setStatus] = useState<CheckerStatus | null>(null);
   const [combo, setCombo] = useState('');
   const [keywords, setKeywords] = useState('');
+  const [saveWithKeyword, setSaveWithKeyword] = useState(true);
+  const [saveNoKeyword, setSaveNoKeyword] = useState(true);
   const [msg, setMsg] = useState('');
   const [busy, setBusy] = useState(false);
   const polling = useRef(false);
@@ -49,7 +51,7 @@ export default function CheckerTab({ onOpenInbox }: { onOpenInbox: (email: strin
     try {
       const d = await api<{ job_id: number; total: number }>('/start_check', {
         method: 'POST',
-        body: { combo, keywords },
+        body: { combo, keywords, save_with_keyword: saveWithKeyword, save_no_keyword: saveNoKeyword },
       });
       setMsg(`Job #${d.job_id} started with ${d.total} combos`);
       void refresh();
@@ -137,6 +139,29 @@ export default function CheckerTab({ onOpenInbox }: { onOpenInbox: (email: strin
           </button>
           <span className="flex-1 min-w-[120px] text-xs text-dim">{msg}</span>
         </div>
+        <div className="flex items-center gap-x-4 gap-y-2 flex-wrap text-[12.5px] text-muted">
+          <span className="font-semibold text-ink">Save valid results:</span>
+          <label className={cn('inline-flex items-center gap-2', !keywords.trim() && 'opacity-50')}>
+            <input
+              type="checkbox"
+              checked={saveWithKeyword}
+              disabled={!keywords.trim()}
+              onChange={(e) => setSaveWithKeyword(e.target.checked)}
+            />
+            With keyword
+          </label>
+          <label className="inline-flex items-center gap-2">
+            <input
+              type="checkbox"
+              checked={saveNoKeyword}
+              onChange={(e) => setSaveNoKeyword(e.target.checked)}
+            />
+            Without keyword
+          </label>
+          <span className="text-[11.5px] text-dim">
+            Unchecked types still appear in Valid results but are not saved or published.
+          </span>
+        </div>
         <div className="h-1.5 rounded-full bg-panel2 overflow-hidden">
           <div
             className="h-full rounded-full bg-gradient-to-r from-accent to-violet transition-[width] duration-300"
@@ -181,6 +206,7 @@ export default function CheckerTab({ onOpenInbox }: { onOpenInbox: (email: strin
               <div className="mt-1.5 text-[11.5px] text-dim break-all">
                 {r.server} · inbox {r.message_count}
                 {r.keyword_found ? ` · keyword ${r.total_keyword}` : ''}
+                {r.saved === false ? ' · not saved' : ''}
               </div>
               <button
                 type="button"
@@ -231,12 +257,16 @@ export default function CheckerTab({ onOpenInbox }: { onOpenInbox: (email: strin
                   </td>
                   <td className={cn(tdCls, 'font-mono max-w-[220px] truncate')}>{r.server}</td>
                   <td className={tdCls}>
-                    <input
-                      type="checkbox"
-                      checked={r.is_public}
-                      disabled={!r.id}
-                      onChange={(e) => togglePublish(r.id, e.target.checked)}
-                    />
+                    {r.saved === false ? (
+                      <span className="text-[11px] text-dim">not saved</span>
+                    ) : (
+                      <input
+                        type="checkbox"
+                        checked={r.is_public}
+                        disabled={!r.id}
+                        onChange={(e) => togglePublish(r.id, e.target.checked)}
+                      />
+                    )}
                   </td>
                   <td className={tdCls}>
                     <button type="button" className={btn('default', 'sm')} onClick={() => onOpenInbox(r.email, r.password)}>

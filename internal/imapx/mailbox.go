@@ -218,6 +218,85 @@ func addrListJSON(list []*imap.Address) []map[string]string {
 
 // ListMessages returns newest-first envelopes, paged with offset from the newest.
 func ListMessages(c Creds, folder string, limit, offset int, query string) (map[string]any, error) {
+	return listMessages(c, folder, limit, offset, query, nil)
+}
+
+// ListMessagesFiltered behaves like ListMessages but only includes envelopes
+// whose sender address passes keep. totals and paging are computed over the
+// filtered result.
+func ListMessagesFiltered(c Creds, folder string, limit, offset int, query string, keep func(fromAddr string) bool) (map[string]any, error) {
+	if keep == nil {
+		return ListMessages(c, folder, limit, offset, query)
+	}
+	return listMessages(c, folder, limit, offset, query, keep)
+}
+
+func envelopeJSON(m *imap.Message) map[string]any {
+	env := m.Envelope
+	if env == nil {
+		env = new(imap.Envelope)
+	}
+	fromName, fromAddr := "", ""
+	if len(env.From) > 0 {
+		a := addrJSON(env.From[0])
+		fromName, fromAddr = a["name"], a["addr"]
+	}
+	unread := true
+	flagged, answered := false, false
+	for _, f := range m.Flags {
+		switch strings.ToLower(f) {
+		case `\seen`:
+			unread = false
+		case `\flagged`:
+			flagged = true
+		case `\answered`:
+			answered = true
+		}
+	}
+	subject := decodeWords(env.Subject)
+	if subject == "" {
+		subject = "(no subject)"
+	}
+	return map[string]any{
+		"uid":        m.Uid,
+		"subject":    subject,
+		"from_name":  fromName,
+		"from_addr":  fromAddr,
+		"to":         strings.Join(envTo(env), ", "),
+		"date":       isoDate(env.Date),
+		"date_raw":   env.Date.Format(time.RFC1123Z),
+		"size":       m.Size,
+		"flags":      strings.Join(m.Flags, " "),
+		"unread":     unread,
+		"flagged":    flagged,
+		"answered":   answered,
+		"message_id": env.MessageId,
+	}
+}
+
+func fetchEnvelopes(cl *client.Client, uids []uint32) ([]map[string]any, error) {
+	set := new(imap.SeqSet)
+	for _, u := range uids {
+		set.AddNum(u)
+	}
+	items := []imap.FetchItem{imap.FetchUid, imap.FetchFlags, imap.FetchRFC822Size, imap.FetchEnvelope}
+	msgs, err := drainMessages(func(ch chan *imap.Message) error { return cl.UidFetch(set, items, ch) })
+	if err != nil {
+		return nil, werr("Fetch failed: %v", err)
+	}
+	order := map[uint32]int{}
+	for i, u := range uids {
+		order[u] = i
+	}
+	sort.SliceStable(msgs, func(i, j int) bool { return order[msgs[i].Uid] < order[msgs[j].Uid] })
+	out := make([]map[string]any, 0, len(msgs))
+	for _, m := range msgs {
+		out = append(out, envelopeJSON(m))
+	}
+	return out, nil
+}
+
+func listMessages(c Creds, folder string, limit, offset int, query string, keep func(fromAddr string) bool) (map[string]any, error) {
 	if folder == "" {
 		folder = "INBOX"
 	}
@@ -246,6 +325,32 @@ func ListMessages(c Creds, folder string, limit, offset int, query string) (map[
 	for i, j := 0, len(uids)-1; i < j; i, j = i+1, j-1 {
 		uids[i], uids[j] = uids[j], uids[i]
 	}
+	if keep != nil {
+		out := make([]map[string]any, 0, limit)
+		matched := 0
+		const batchSize = 200
+		for start := 0; start < len(uids); start += batchSize {
+			end := start + batchSize
+			if end > len(uids) {
+				end = len(uids)
+			}
+			page, err := fetchEnvelopes(cl, uids[start:end])
+			if err != nil {
+				return nil, err
+			}
+			for _, m := range page {
+				addr, _ := m["from_addr"].(string)
+				if !keep(addr) {
+					continue
+				}
+				matched++
+				if matched > offset && len(out) < limit {
+					out = append(out, m)
+				}
+			}
+		}
+		return map[string]any{"total": matched, "messages": out, "folder": folder}, nil
+	}
 	total := len(uids)
 	if offset >= total {
 		return map[string]any{"total": total, "messages": []any{}, "folder": folder}, nil
@@ -253,63 +358,9 @@ func ListMessages(c Creds, folder string, limit, offset int, query string) (map[
 	if offset+limit > total {
 		limit = total - offset
 	}
-	sliced := uids[offset : offset+limit]
-	set := new(imap.SeqSet)
-	for _, u := range sliced {
-		set.AddNum(u)
-	}
-	items := []imap.FetchItem{imap.FetchUid, imap.FetchFlags, imap.FetchRFC822Size, imap.FetchEnvelope}
-	msgs, err := drainMessages(func(ch chan *imap.Message) error { return cl.UidFetch(set, items, ch) })
+	out, err := fetchEnvelopes(cl, uids[offset:offset+limit])
 	if err != nil {
-		return nil, werr("Fetch failed: %v", err)
-	}
-	order := map[uint32]int{}
-	for i, u := range sliced {
-		order[u] = i
-	}
-	sort.SliceStable(msgs, func(i, j int) bool { return order[msgs[i].Uid] < order[msgs[j].Uid] })
-	out := make([]map[string]any, 0, len(msgs))
-	for _, m := range msgs {
-		env := m.Envelope
-		if env == nil {
-			env = new(imap.Envelope)
-		}
-		fromName, fromAddr := "", ""
-		if len(env.From) > 0 {
-			a := addrJSON(env.From[0])
-			fromName, fromAddr = a["name"], a["addr"]
-		}
-		unread := true
-		flagged, answered := false, false
-		for _, f := range m.Flags {
-			switch strings.ToLower(f) {
-			case `\seen`:
-				unread = false
-			case `\flagged`:
-				flagged = true
-			case `\answered`:
-				answered = true
-			}
-		}
-		subject := decodeWords(env.Subject)
-		if subject == "" {
-			subject = "(no subject)"
-		}
-		out = append(out, map[string]any{
-			"uid":        m.Uid,
-			"subject":    subject,
-			"from_name":  fromName,
-			"from_addr":  fromAddr,
-			"to":         strings.Join(envTo(env), ", "),
-			"date":       isoDate(env.Date),
-			"date_raw":   env.Date.Format(time.RFC1123Z),
-			"size":       m.Size,
-			"flags":      strings.Join(m.Flags, " "),
-			"unread":     unread,
-			"flagged":    flagged,
-			"answered":   answered,
-			"message_id": env.MessageId,
-		})
+		return nil, err
 	}
 	return map[string]any{"total": total, "messages": out, "folder": folder}, nil
 }

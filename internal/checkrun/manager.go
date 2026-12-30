@@ -29,7 +29,7 @@ func ParseCombos(text string) []Combo {
 		if i <= 0 || i == len(line)-1 {
 			continue
 		}
-		email := strings.TrimSpace(line[:i])
+		email := strings.ToLower(strings.TrimSpace(line[:i]))
 		pw := strings.TrimSpace(line[i+1:])
 		if email == "" || pw == "" || !strings.Contains(email, "@") {
 			continue
@@ -53,6 +53,7 @@ type ValidRow struct {
 	Error        string `json:"error"`
 	IsPublic     bool   `json:"is_public"`
 	Slug         string `json:"slug"`
+	Saved        bool   `json:"saved"`
 	Timestamp    string `json:"timestamp"`
 }
 
@@ -61,22 +62,24 @@ type Manager struct {
 	st   *store.Store
 	Pace time.Duration
 
-	mu       sync.Mutex
-	running  bool
-	stopped  bool
-	jobID    int64
-	userID   int64
-	total    int
-	valid    int
-	invalid  int
-	vkw      int
-	vnkw     int
-	checked  int
-	keywords []string
-	rows     []ValidRow
-	cancel   context.CancelFunc
-	finished chan struct{}
-	wg       sync.WaitGroup
+	mu              sync.Mutex
+	running         bool
+	stopped         bool
+	jobID           int64
+	userID          int64
+	total           int
+	valid           int
+	invalid         int
+	vkw             int
+	vnkw            int
+	checked         int
+	keywords        []string
+	saveWithKeyword bool
+	saveNoKeyword   bool
+	rows            []ValidRow
+	cancel          context.CancelFunc
+	finished        chan struct{}
+	wg              sync.WaitGroup
 }
 
 func New(st *store.Store) *Manager {
@@ -106,7 +109,7 @@ func New(st *store.Store) *Manager {
 					ID: a.ID, Email: a.Email, Password: a.Password, Status: "valid",
 					Server: a.Server, MessageCount: a.MessageCount, KeywordFound: a.KeywordFound,
 					TotalKeyword: a.TotalKeyword, Match: a.Match, Error: a.Error,
-					IsPublic: a.IsPublic, Slug: a.PublicSlug, Timestamp: ts,
+					IsPublic: a.IsPublic, Slug: a.PublicSlug, Saved: true, Timestamp: ts,
 				})
 			}
 		}
@@ -115,7 +118,10 @@ func New(st *store.Store) *Manager {
 }
 
 // Start launches a new check job. Any running job is stopped first.
-func (m *Manager) Start(userID int64, combos []Combo, keywords []string, threads int) (int64, error) {
+// saveWithKeyword / saveNoKeyword control which valid results are persisted to
+// the database (and therefore possibly auto-published); unchecked results still
+// appear in the live Valid results table but are not stored.
+func (m *Manager) Start(userID int64, combos []Combo, keywords []string, threads int, saveWithKeyword, saveNoKeyword bool) (int64, error) {
 	m.stopAndWait()
 
 	if threads < 1 {
@@ -141,6 +147,8 @@ func (m *Manager) Start(userID int64, combos []Combo, keywords []string, threads
 	m.valid, m.invalid, m.vkw, m.vnkw, m.checked = 0, 0, 0, 0, 0
 	m.rows = []ValidRow{}
 	m.keywords = keywords
+	m.saveWithKeyword = saveWithKeyword
+	m.saveNoKeyword = saveNoKeyword
 	m.cancel = cancel
 	m.finished = make(chan struct{})
 	m.wg.Add(threads)
@@ -178,6 +186,7 @@ func (m *Manager) Start(userID int64, combos []Combo, keywords []string, threads
 }
 
 func (m *Manager) runOne(ctx context.Context, combo Combo) {
+	combo.Email = strings.ToLower(strings.TrimSpace(combo.Email))
 	res := imapx.Check(m.st, combo.Email, combo.Password, m.keywords)
 	nowS := time.Now().Format("15:04:05")
 
@@ -195,21 +204,45 @@ func (m *Manager) runOne(ctx context.Context, combo Combo) {
 		} else {
 			m.vnkw++
 		}
-		acc := &store.Account{
-			Email: combo.Email, Password: combo.Password, Server: res.Server,
-			Host: res.Host, Port: res.Port, Status: "valid", MessageCount: res.MessageCount,
-			KeywordFound: res.KeywordFound, TotalKeyword: res.TotalKeyword, Match: res.Match,
-			Error: res.Error, JobID: m.jobID, UserID: m.userID,
-			// Valid results go straight to the public pool unless the admin turned it off.
-			IsPublic: m.st.GetSettingBool("auto_publish", true),
+		shouldSave := m.saveNoKeyword
+		if len(m.keywords) > 0 && res.KeywordFound {
+			shouldSave = m.saveWithKeyword
 		}
-		if _, err := m.st.UpsertAccount(acc); err == nil {
-			m.rows = append(m.rows, ValidRow{
-				ID: acc.ID, Email: combo.Email, Password: combo.Password, Status: "valid",
-				Server: res.Server, MessageCount: res.MessageCount, KeywordFound: res.KeywordFound,
-				TotalKeyword: res.TotalKeyword, Match: res.Match, IsPublic: acc.IsPublic,
-				Slug: acc.PublicSlug, Timestamp: nowS,
-			})
+		row := ValidRow{
+			Email: combo.Email, Password: combo.Password, Status: "valid",
+			Server: res.Server, MessageCount: res.MessageCount, KeywordFound: res.KeywordFound,
+			TotalKeyword: res.TotalKeyword, Match: res.Match, Error: res.Error,
+			Saved: shouldSave, Timestamp: nowS,
+		}
+		if shouldSave {
+			acc := &store.Account{
+				Email: combo.Email, Password: combo.Password, Server: res.Server,
+				Host: res.Host, Port: res.Port, Status: "valid", MessageCount: res.MessageCount,
+				KeywordFound: res.KeywordFound, TotalKeyword: res.TotalKeyword, Match: res.Match,
+				Error: res.Error, JobID: m.jobID, UserID: m.userID,
+				// Saved valid results go straight to the public pool unless auto_publish is off.
+				IsPublic: m.st.GetSettingBool("auto_publish", true),
+			}
+			if _, err := m.st.UpsertAccount(acc); err == nil {
+				row.ID, row.Email = acc.ID, acc.Email
+				row.IsPublic, row.Slug = acc.IsPublic, acc.PublicSlug
+			} else {
+				row.Saved = false
+				row.Error = err.Error()
+			}
+		}
+		// Re-checking the same mailbox updates its single row instead of
+		// showing duplicates in the live valid table.
+		merged := false
+		for i := range m.rows {
+			if strings.EqualFold(m.rows[i].Email, row.Email) {
+				m.rows[i] = row
+				merged = true
+				break
+			}
+		}
+		if !merged {
+			m.rows = append(m.rows, row)
 		}
 	} else {
 		m.invalid++

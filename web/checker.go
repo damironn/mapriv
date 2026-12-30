@@ -24,8 +24,10 @@ func splitKeywords(raw string) []string {
 func (s *Server) handleStartCheck(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
 	var req struct {
-		Combo    string `json:"combo"`
-		Keywords string `json:"keywords"`
+		Combo           string `json:"combo"`
+		Keywords        string `json:"keywords"`
+		SaveWithKeyword *bool  `json:"save_with_keyword"`
+		SaveNoKeyword   *bool  `json:"save_no_keyword"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		fail(w, 400, "Invalid request body")
@@ -37,6 +39,13 @@ func (s *Server) handleStartCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	keywords := splitKeywords(req.Keywords)
+	saveWithKeyword, saveNoKeyword := true, true
+	if req.SaveWithKeyword != nil {
+		saveWithKeyword = *req.SaveWithKeyword
+	}
+	if req.SaveNoKeyword != nil {
+		saveNoKeyword = *req.SaveNoKeyword
+	}
 
 	if u.RefreshQuota() {
 		_ = s.st.SaveUser(u)
@@ -65,7 +74,7 @@ func (s *Server) handleStartCheck(w http.ResponseWriter, r *http.Request) {
 	if threads > 100 {
 		threads = 100
 	}
-	jobID, err := s.mgr.Start(u.ID, combos, keywords, threads)
+	jobID, err := s.mgr.Start(u.ID, combos, keywords, threads, saveWithKeyword, saveNoKeyword)
 	if err != nil {
 		fail(w, 500, err.Error())
 		return

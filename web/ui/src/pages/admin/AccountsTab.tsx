@@ -38,8 +38,9 @@ export default function AccountsTab({ onOpenInbox }: { onOpenInbox: (email: stri
   const [linkFor, setLinkFor] = useState<Account | null>(null);
   const [linkValue, setLinkValue] = useState('10');
   const [linkUnit, setLinkUnit] = useState<LinkUnit>('min');
+  const [linkOnlyMeta, setLinkOnlyMeta] = useState(false);
   const [linkBusy, setLinkBusy] = useState(false);
-  const [linkOut, setLinkOut] = useState<{ url: string; expires_at: string; expires_in: number } | null>(null);
+  const [linkOut, setLinkOut] = useState<{ url: string; expires_at: string; expires_in: number; only_meta?: boolean } | null>(null);
 
   const load = useCallback(
     async (p: number, f: typeof filters) => {
@@ -114,6 +115,7 @@ export default function AccountsTab({ onOpenInbox }: { onOpenInbox: (email: stri
     setLinkFor(a);
     setLinkValue('10');
     setLinkUnit('min');
+    setLinkOnlyMeta(false);
     setLinkOut(null);
   };
 
@@ -122,9 +124,9 @@ export default function AccountsTab({ onOpenInbox }: { onOpenInbox: (email: stri
     setLinkBusy(true);
     try {
       const mins = Math.max(1, Math.min(43200, Math.round((Number(linkValue) || 10) * UNIT_MINUTES[linkUnit])));
-      const d = await api<{ url: string; expires_at: string; expires_in: number }>(
+      const d = await api<{ url: string; expires_at: string; expires_in: number; only_meta?: boolean }>(
         `/admin/accounts/${linkFor.id}/link`,
-        { method: 'POST', body: { minutes: mins } },
+        { method: 'POST', body: { minutes: mins, only_meta: linkOnlyMeta } },
       );
       setLinkOut(d);
       toast('Access link created', 'ok');
@@ -148,16 +150,15 @@ export default function AccountsTab({ onOpenInbox }: { onOpenInbox: (email: stri
 
   const publishAll = async () => {
     try {
-      const d = await api<{ updated: number; deduped?: number }>('/admin/accounts' + filterParams, {
+      const d = await api<{ updated: number; deduped?: number; skipped?: number }>('/admin/accounts' + filterParams, {
         method: 'PATCH',
         body: { is_public: true },
       });
-      toast(
-        d.deduped
-          ? `${d.updated} accounts published, ${d.deduped} duplicates removed`
-          : `${d.updated} accounts published to free mail`,
-        'ok',
-      );
+      const parts: string[] = [];
+      parts.push(d.updated > 0 ? `${d.updated} unused accounts published to free mail` : 'No eligible unused accounts to publish');
+      if (d.deduped) parts.push(`${d.deduped} duplicates removed`);
+      if (d.skipped) parts.push(`${d.skipped} used/in-use skipped`);
+      toast(parts.join(', '), d.updated > 0 || d.deduped ? 'ok' : '');
       void load(page, filters);
     } catch (err) {
       toast(err instanceof Error ? err.message : 'Publish failed', 'err');
@@ -225,7 +226,12 @@ export default function AccountsTab({ onOpenInbox }: { onOpenInbox: (email: stri
         <button type="button" className={btn('primary', 'sm')} onClick={copyAll} title="Copy all accounts: email|password|host:port">
           <Copy size={13} /> Copy all
         </button>
-        <button type="button" className={btn('green', 'sm')} onClick={publishAll} title="Publish all accounts matching the filter">
+        <button
+          type="button"
+          className={btn('green', 'sm')}
+          onClick={publishAll}
+          title="Publish only valid, never-used accounts matching the filter. Used, leased/in-use, retired, and invalid accounts are skipped."
+        >
           <Send size={13} /> Publish all
         </button>
         <button type="button" className={btn('ghost', 'sm')} onClick={dedupe} title="Remove duplicate accounts (same email, ignoring case and spaces)">
@@ -425,30 +431,50 @@ export default function AccountsTab({ onOpenInbox }: { onOpenInbox: (email: stri
           <div className="flex items-end gap-2">
             <label className={cn(fieldCls, 'flex-1 min-w-0')}>
               Expires in
-              <div className="flex items-center gap-1.5">
-                <input
-                  className={inputCls}
-                  type="number"
-                  min={1}
-                  max={43200}
-                  value={linkValue}
-                  onChange={(e) => setLinkValue(e.target.value)}
-                />
-                <select
-                  className={cn(inputCls, 'w-auto shrink-0')}
-                  value={linkUnit}
-                  onChange={(e) => setLinkUnit(e.target.value as LinkUnit)}
-                >
-                  <option value="min">minutes</option>
-                  <option value="hour">hours</option>
-                  <option value="day">days</option>
-                </select>
+              <div className="flex items-center gap-1.5 w-full">
+                <div className="w-[100px] shrink-0">
+                  <input
+                    className={inputCls}
+                    type="number"
+                    min={1}
+                    max={43200}
+                    value={linkValue}
+                    onChange={(e) => setLinkValue(e.target.value)}
+                  />
+                </div>
+                <div className="flex-1 min-w-0">
+                  <select
+                    className={inputCls}
+                    value={linkUnit}
+                    onChange={(e) => setLinkUnit(e.target.value as LinkUnit)}
+                  >
+                    <option value="min">minutes</option>
+                    <option value="hour">hours</option>
+                    <option value="day">days</option>
+                  </select>
+                </div>
               </div>
             </label>
             <button type="button" className={btn('primary')} onClick={createLink} disabled={linkBusy}>
               {linkBusy ? 'Creating...' : 'Generate link'}
             </button>
           </div>
+
+          <label className="flex items-start gap-2 mt-3 text-[12px] text-muted cursor-pointer select-none">
+            <input
+              type="checkbox"
+              className="mt-0.5 shrink-0"
+              checked={linkOnlyMeta}
+              onChange={(e) => setLinkOnlyMeta(e.target.checked)}
+            />
+            <span>
+              <span className="block text-ink font-semibold">Only Meta messages</span>
+              <span className="block text-[11px] text-dim">
+                Hide other senders. Matches meta.com, facebook.com, facebookmail.com, fb.com, instagram.com and
+                whatsapp.com including subdomains.
+              </span>
+            </span>
+          </label>
 
           {linkOut && (
             <div className="mt-3 rounded-lg border border-line bg-[#0b0e14] p-3">
@@ -457,6 +483,7 @@ export default function AccountsTab({ onOpenInbox }: { onOpenInbox: (email: stri
               <div className="flex items-center justify-between gap-2 mt-2.5">
                 <span className="text-[11.5px] text-dim">
                   Expires {fmtDate(linkOut.expires_at)} ({fmtSpan(Math.max(1, Math.round(linkOut.expires_in / 60)))})
+                  {linkOut.only_meta ? ' · Meta only' : ''}
                 </span>
                 <CopyButton text={window.location.origin + linkOut.url} />
               </div>

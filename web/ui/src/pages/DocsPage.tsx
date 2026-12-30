@@ -241,9 +241,24 @@ export default function DocsPage() {
                 reopens the same mailbox while the lease is still active.
               </li>
               <li>
+                Admin access links can enable <b>Only Meta messages</b>. The session then reports{' '}
+                <code className="font-mono text-[12px] bg-white/5 px-1.5 py-0.5 rounded text-ink">only_meta: true</code>{' '}
+                and every list, search, OTP, wait and SSE endpoint only sees messages whose sender domain is Meta
+                (meta.com, facebook.com, facebookmail.com, fb.com, instagram.com, whatsapp.com and subdomains). Direct
+                lookup of a hidden message returns 404.
+              </li>
+              <li>
                 Fixed TTL <code className="font-mono text-[12px] bg-white/5 px-1.5 py-0.5 rounded text-ink">public_session_minutes</code>{' '}
-                (default 10): counted from the claim. Refreshing or polling never extends it; once it runs out the
-                token returns 404 and the public mailbox is deleted.
+                (default 10 minutes, configurable up to 30 days in admin Settings): counted from the claim.
+                Refreshing or polling never extends it; once it runs out the token returns 404 and the public mailbox
+                is deleted.
+              </li>
+              <li>
+                Admin <b>Settings → Free mail: Only Meta messages</b>{' '}
+                (<code className="font-mono text-[12px] bg-white/5 px-1.5 py-0.5 rounded text-ink">public_only_meta</code>)
+                applies the Meta sender filter to every free-mail claim; the session reports{' '}
+                <code className="font-mono text-[12px] bg-white/5 px-1.5 py-0.5 rounded text-ink">only_meta: true</code>.
+                Admin access links keep their own per-link option.
               </li>
             </ul>
           </section>
@@ -284,28 +299,28 @@ export default function DocsPage() {
               <Endpoint
                 method="POST"
                 path="/api/public/session"
-                desc="Claim one free mailbox. Rate limit: public_claim_per_minute per IP (default 30)."
+                desc="Claim one free mailbox. Rate limit: public_claim_per_minute per IP (default 30). TTL: public_session_minutes (default 10 minutes, max 30 days)."
                 response={`{
   "success": true,
   "token": "8be151c29d0f7a3de14e8fe8",
   "email": "abc@domain.tld",
   "expires_at": "2026-12-25T13:25:09Z",
-  "expires_in": 899,
+  "expires_in": 599,
   "available": 12,
   "endpoints": { "messages": "/api/public/session/8be151.../messages", ... }
 }`}
-                note="429 = rate limited · 503 = pool empty"
+                note="429 = rate limited · 503 = pool empty · only_meta follows admin setting public_only_meta"
               />
               <Endpoint
                 method="GET"
                 path="/api/public/session/{token}"
-                desc="Session info; also extends the lease."
-                response={`{"success":true,"token":"8be151...","email":"abc@domain.tld","expires_at":"...","expires_in":899,"available":12}`}
+                desc="Session info with fixed expiry. Does not extend the lease."
+                response={`{"success":true,"token":"8be151...","email":"abc@domain.tld","expires_at":"...","expires_in":599,"available":12}`}
               />
               <Endpoint
                 method="POST"
                 path="/api/public/session/{token}/release"
-                desc="Delete the mailbox now. Public mailboxes are single-use, so the session ends and the account row is removed from the pool for good."
+                desc="Delete the mailbox now. Public mailboxes are single-use, so the session ends and the account row is removed from the pool for good. Admin access links only end the link and unlock the mailbox."
                 response={`{"success":true,"released":true,"deleted":true,"permanent":false,"available":13}`}
               />
             </div>
@@ -317,7 +332,7 @@ export default function DocsPage() {
               <Endpoint
                 method="GET"
                 path="/api/public/session/{token}/messages"
-                desc="Up to 5 latest messages. total is always the full inbox count."
+                desc="Up to 5 latest messages. total is the inbox count; for only_meta sessions (admin link or public_only_meta) both only count Meta senders."
                 params={[
                   { name: 'q', desc: 'Keyword. Searched in From/To/Subject, then body.' },
                   { name: 'offset', desc: 'Default 0. offset=5 returns messages 6 and onward.' },
@@ -395,8 +410,8 @@ export default function DocsPage() {
                     ['codes', 'All code candidates, most contextual first (max 10).'],
                     ['links', 'http(s) URLs from HTML hrefs + text, deduped (max 20).'],
                     ['uid', 'Message number in the mailbox; increases over time and is used for after.'],
-                    ['total', 'Total messages in the inbox, not the number returned.'],
-                    ['expires_in', 'Seconds left before the session idle-expires.'],
+                    ['total', 'Total messages in the inbox (or only Meta messages for an only_meta session), not the number returned.'],
+                    ['expires_in', 'Seconds left before the fixed TTL expires (counted from claim; never extended).'],
                   ].map(([k, v]) => (
                     <tr key={k} className="border-b border-line last:border-b-0">
                       <td className="px-3.5 py-2 font-mono text-accent2 whitespace-nowrap w-[110px]">{k}</td>
@@ -436,7 +451,7 @@ export default function DocsPage() {
                 <li>5 latest messages per page (limit clamped to 5)</li>
                 <li>1 mailbox = 1 active session, no duplicates</li>
                 <li>wait holds up to 30 seconds per call</li>
-                <li>Lease defaults to 15 minutes, extended on every call</li>
+                <li>Lease defaults to 10 minutes (public_session_minutes), fixed from claim and configurable up to 30 days</li>
               </ul>
             </div>
           </section>

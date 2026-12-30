@@ -2,7 +2,7 @@
   "openapi": "3.0.3",
   "info": {
     "title": "Mapriv Free Mail API",
-    "version": "1.3.0",
+    "version": "1.5.0",
     "description": "Klaim mailbox publik hasil checker (lease eksklusif per sesi, sekali pakai), baca pesan, tunggu email masuk (long-poll), dan ambil OTP / link verifikasi. Semua data mailbox berasal dari akun valid yang otomatis dipublikasikan."
   },
   "servers": [
@@ -52,7 +52,7 @@
           "Session"
         ],
         "summary": "Klaim satu mailbox (eksklusif)",
-        "description": "Mengambil satu mailbox publik yang sedang tidak dipakai dan membuat sesi. Mailbox yang sama tidak akan diberikan ke pemanggil lain selama sesi aktif. Dibatasi public_claim_per_minute per IP (default 30); pool kosong → 503.",
+        "description": "Mengambil satu mailbox publik yang sedang tidak dipakai dan membuat sesi. Mailbox yang sama tidak akan diberikan ke pemanggil lain selama sesi aktif. Dibatasi public_claim_per_minute per IP (default 30); pool kosong → 503. TTL diatur lewat setting admin public_session_minutes (default 10 menit, maks 30 hari). Jika admin mengaktifkan public_only_meta, sesi publik hanya menampilkan pesan dari domain Meta dan payload membawa only_meta=true.",
         "responses": {
           "200": {
             "description": "Sesi baru",
@@ -129,7 +129,7 @@
           "Messages"
         ],
         "summary": "5 pesan terbaru (paging pakai offset)",
-        "description": "Mengembalikan maksimal 5 pesan terbaru (limit di-clamp ke 5). total tetap jumlah seluruh pesan di inbox; pesan lebih lama diambil dengan offset=5, 10, dst.",
+        "description": "Mengembalikan maksimal 5 pesan terbaru (limit di-clamp ke 5). Jika only_meta aktif (access link dengan only_meta=true atau setting admin public_only_meta untuk free mail), hanya pesan dari domain Meta (meta.com, facebook.com, facebookmail.com, fb.com, instagram.com, whatsapp.com dan subdomainnya) yang dihitung dan dikembalikan; total mengikuti hasil filter. Pesan lebih lama diambil dengan offset=5, 10, dst.",
         "parameters": [
           {
             "$ref": "#/components/parameters/Token"
@@ -228,7 +228,7 @@
             }
           },
           "404": {
-            "description": "Token/sesi tidak valid",
+            "description": "Token/sesi tidak valid atau pesan di luar filter Meta",
             "content": {
               "application/json": {
                 "schema": {
@@ -256,7 +256,7 @@
           "Messages"
         ],
         "summary": "Pesan terbaru yang cocok + OTP/link (sekali cek)",
-        "description": "Mengambil pesan terbaru yang cocok q dengan uid > after, lalu mengembalikan otp, codes, links dan message-nya. Kalau belum ada yang cocok → 200 dengan found:false.",
+        "description": "Mengambil pesan terbaru yang cocok q dengan uid > after, lalu mengembalikan otp, codes, links dan message-nya. Sesi dengan only_meta aktif (access link atau setting admin public_only_meta) hanya mempertimbangkan pesan dari domain Meta. Kalau belum ada yang cocok → 200 dengan found:false.",
         "parameters": [
           {
             "$ref": "#/components/parameters/Token"
@@ -311,7 +311,7 @@
           "Messages"
         ],
         "summary": "Long-poll menunggu pesan baru",
-        "description": "Polling inbox tiap 2 detik sampai ada pesan dengan uid > after (dan cocok q) atau timeout (maks 30 detik per panggilan).",
+        "description": "Polling inbox tiap 2 detik sampai ada pesan dengan uid > after (dan cocok q) atau timeout (maks 30 detik per panggilan). Sesi dengan only_meta aktif (access link atau setting admin public_only_meta) hanya mempertimbangkan pesan dari domain Meta.",
         "parameters": [
           {
             "$ref": "#/components/parameters/Token"
@@ -457,7 +457,7 @@
           "Messages"
         ],
         "summary": "Server-Sent Events: push email baru",
-        "description": "Stream text/event-stream. Event: hello {email, expires_at, total, newest_uid}, mail {email, total, newest_uid, expires_at} saat inbox berubah, expired {error} kalau sesi berakhir. Polling IMAP tiap 3 detik, heartbeat tiap 15 detik.",
+        "description": "Stream text/event-stream. Event: hello {email, expires_at, total, newest_uid}, mail {email, total, newest_uid, expires_at} saat inbox berubah, expired {error} kalau sesi berakhir. Untuk sesi dengan only_meta aktif (access link atau setting admin public_only_meta), total dan event mail hanya menghitung pesan dari domain Meta. Polling IMAP tiap 3 detik, heartbeat tiap 15 detik.",
         "parameters": [
           {
             "$ref": "#/components/parameters/Token"
@@ -560,10 +560,14 @@
           },
           "expires_in": {
             "type": "integer",
-            "description": "Detik tersisa; diperpanjang tiap kali sesi dipanggil"
+            "description": "Detik tersisa; TTL tetap sejak klaim dan tidak diperpanjang oleh request berikutnya"
           },
           "available": {
             "type": "integer"
+          },
+          "only_meta": {
+            "type": "boolean",
+            "description": "true untuk access link admin dengan opsi Only Meta, atau untuk sesi free mail saat setting admin public_only_meta aktif"
           },
           "endpoints": {
             "type": "object",
@@ -636,7 +640,7 @@
           },
           "total": {
             "type": "integer",
-            "description": "Jumlah seluruh pesan di inbox"
+            "description": "Jumlah seluruh pesan di inbox (atau hanya pesan Meta untuk sesi dengan only_meta aktif)"
           },
           "offset": {
             "type": "integer"

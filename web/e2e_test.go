@@ -19,6 +19,7 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -1287,6 +1288,180 @@ func TestAutoPublishAndBulkPublish(t *testing.T) {
 	}
 }
 
+func TestCheckerSaveOptions(t *testing.T) {
+	a, _, _ := newApp(t)
+	a.mustOK("POST", "/auth/login", map[string]string{"username": adminUser, "password": adminPass}, "")
+	run := func(keywords string, saveWithKeyword, saveNoKeyword bool) map[string]any {
+		body := map[string]any{
+			"combo":             testEmail + ":" + testPass + "\n" + testEmail2 + ":" + testPass2,
+			"keywords":          keywords,
+			"save_with_keyword": saveWithKeyword,
+			"save_no_keyword":   saveNoKeyword,
+		}
+		a.mustOK("POST", "/start_check", body, "")
+		return a.waitIdle(20 * time.Second)
+	}
+	rows := func(st map[string]any) []map[string]any {
+		out := make([]map[string]any, 0)
+		for _, raw := range st["valid_emails"].([]any) {
+			out = append(out, raw.(map[string]any))
+		}
+		return out
+	}
+
+	// Keyword matches: save with keyword on, no-keyword off → stored.
+	st := run("invoice", true, false)
+	if st["valid_count"].(float64) != 2 || st["valid_with_keyword"].(float64) != 2 {
+		t.Fatalf("expected 2 keyword matches, got %v", st)
+	}
+	for _, r := range rows(st) {
+		if r["saved"] != true || r["id"].(float64) <= 0 {
+			t.Fatalf("keyword result should be saved: %v", r)
+		}
+	}
+	if accs := a.mustOK("GET", "/admin/accounts", nil, ""); accs["total"].(float64) != 2 {
+		t.Fatalf("expected 2 stored keyword accounts, got %v", accs)
+	}
+
+	// No keyword matches + save no-keyword off → valid rows shown but not stored.
+	a.mustOK("DELETE", "/admin/accounts?confirm=DELETE", nil, "")
+	st = run("zzz-no-match", true, false)
+	if st["valid_no_keyword"].(float64) != 2 {
+		t.Fatalf("expected 2 valid no-keyword rows, got %v", st)
+	}
+	if got := rows(st); len(got) != 2 {
+		t.Fatalf("expected 2 live valid rows, got %v", got)
+	} else {
+		for _, r := range got {
+			if r["saved"] != false || r["id"].(float64) != 0 {
+				t.Fatalf("no-keyword result must not be saved: %v", r)
+			}
+		}
+	}
+	if accs := a.mustOK("GET", "/admin/accounts", nil, ""); accs["total"].(float64) != 0 {
+		t.Fatalf("expected 0 stored accounts, got %v", accs)
+	}
+
+	// No keyword matches + save no-keyword on → stored.
+	st = run("zzz-no-match", false, true)
+	if st["valid_no_keyword"].(float64) != 2 {
+		t.Fatalf("expected 2 valid no-keyword rows, got %v", st)
+	}
+	for _, r := range rows(st) {
+		if r["saved"] != true || r["id"].(float64) <= 0 {
+			t.Fatalf("no-keyword result should be saved: %v", r)
+		}
+	}
+	if accs := a.mustOK("GET", "/admin/accounts", nil, ""); accs["total"].(float64) != 2 {
+		t.Fatalf("expected 2 stored no-keyword accounts, got %v", accs)
+	}
+
+	// Keyword matches + save with-keyword off → not stored even though matched.
+	a.mustOK("DELETE", "/admin/accounts?confirm=DELETE", nil, "")
+	st = run("invoice", false, true)
+	if st["valid_with_keyword"].(float64) != 2 {
+		t.Fatalf("expected 2 keyword matches, got %v", st)
+	}
+	for _, r := range rows(st) {
+		if r["saved"] != false || r["id"].(float64) != 0 {
+			t.Fatalf("keyword result should be skipped: %v", r)
+		}
+	}
+	if accs := a.mustOK("GET", "/admin/accounts", nil, ""); accs["total"].(float64) != 0 {
+		t.Fatalf("expected 0 stored accounts, got %v", accs)
+	}
+
+	// Omitted save flags keep the old behavior (save both kinds).
+	a.mustOK("POST", "/start_check", map[string]string{
+		"combo": testEmail + ":" + testPass, "keywords": "invoice",
+	}, "")
+	st = a.waitIdle(20 * time.Second)
+	if accs := a.mustOK("GET", "/admin/accounts", nil, ""); accs["total"].(float64) != 1 {
+		t.Fatalf("omitted save flags should still store valid accounts, got %v", accs)
+	}
+	_ = st
+}
+
+func TestBulkPublishSkipsUsedAndInUseAccounts(t *testing.T) {
+	a, host, port := newApp(t)
+	seed := func(email, status string) *store.Account {
+		acc := &store.Account{
+			Email: email, Password: testPass, Server: net.JoinHostPort(host, strconv.Itoa(port)),
+			Host: host, Port: port, Status: status,
+		}
+		if _, err := a.store.UpsertAccount(acc); err != nil {
+			t.Fatalf("seed %q: %v", email, err)
+		}
+		got, err := a.store.GetAccountByEmail(email)
+		if err != nil || got == nil {
+			t.Fatalf("load seeded %q: %v", email, err)
+		}
+		return got
+	}
+	seed("unused@test.local", "valid")
+	used := seed("used@test.local", "valid")
+	inUse := seed("inuse@test.local", "valid")
+	seed("invalid@test.local", "invalid")
+
+	// Admin access links mark the mailbox as used. Releasing one unlocks the
+	// account but keeps it used; leaving one active keeps it in use.
+	l1, err := a.store.CreateAdminLink(used.ID, 30*time.Minute, false)
+	if err != nil {
+		t.Fatalf("create released admin link: %v", err)
+	}
+	if _, err := a.store.ReleaseMailSession(l1.Token, false); err != nil {
+		t.Fatalf("release admin link: %v", err)
+	}
+	if _, err := a.store.CreateAdminLink(inUse.ID, 30*time.Minute, false); err != nil {
+		t.Fatalf("create active admin link: %v", err)
+	}
+	for _, id := range []int64{used.ID, inUse.ID} {
+		got, err := a.store.GetAccountByID(id)
+		if err != nil || got == nil || got.UseCount == 0 {
+			t.Fatalf("admin-linked account %d should be marked used, got %+v (%v)", id, got, err)
+		}
+	}
+
+	a.mustOK("POST", "/auth/login", map[string]string{"username": adminUser, "password": adminPass}, "")
+	res := a.mustOK("PATCH", "/admin/accounts", map[string]any{"is_public": true}, "")
+	if res["updated"].(float64) != 1 || res["skipped"].(float64) != 3 {
+		t.Fatalf("expected 1 published and 3 skipped, got %v", res)
+	}
+	accs := a.mustOK("GET", "/admin/accounts?per_page=50", nil, "")
+	pubByEmail := map[string]bool{}
+	for _, raw := range accs["accounts"].([]any) {
+		m := raw.(map[string]any)
+		pubByEmail[m["email"].(string)] = m["is_public"].(bool)
+	}
+	if !pubByEmail["unused@test.local"] || pubByEmail["used@test.local"] || pubByEmail["inuse@test.local"] || pubByEmail["invalid@test.local"] {
+		t.Fatalf("unexpected publish flags: %v", pubByEmail)
+	}
+	if pub := a.mustOK("GET", "/api/public/mailboxes", nil, ""); pub["total"].(float64) != 1 || pub["available"].(float64) != 1 {
+		t.Fatalf("pool should only contain the unused account, got %v", pub)
+	}
+
+	// Even after an admin link ends, Publish all must not pick that mailbox up.
+	expiring := seed("expiring@test.local", "valid")
+	if _, err := a.store.CreateAdminLink(expiring.ID, time.Millisecond, false); err != nil {
+		t.Fatalf("create short admin link: %v", err)
+	}
+	time.Sleep(1200 * time.Millisecond)
+	if err := a.store.CleanupMailSessions(); err != nil {
+		t.Fatalf("cleanup: %v", err)
+	}
+	expiringNow, err := a.store.GetAccountByID(expiring.ID)
+	if err != nil || expiringNow == nil || expiringNow.InUse || expiringNow.UseCount == 0 {
+		t.Fatalf("expired admin-linked account should stay used + unlocked: %+v (%v)", expiringNow, err)
+	}
+	res = a.mustOK("PATCH", "/admin/accounts?public=0", map[string]any{"is_public": true}, "")
+	if res["updated"].(float64) != 0 || res["skipped"].(float64) != 4 {
+		t.Fatalf("used/in-use/invalid rows must stay skipped, got %v", res)
+	}
+	if got, err := a.store.GetAccountByID(expiring.ID); err != nil || got == nil || got.IsPublic {
+		t.Fatalf("expired admin-linked account must remain unpublished: %+v (%v)", got, err)
+	}
+}
+
 func TestAdminPathCustom(t *testing.T) {
 	a, _, _ := newAppEnv(t, Env{DefaultDailyQuota: 1000, DBPath: "test.db", AdminPath: "/panel-secret"})
 
@@ -1544,27 +1719,35 @@ func TestDedupeAndTenMinuteTTL(t *testing.T) {
 			t.Fatalf("seed %q: %v", email, err)
 		}
 	}
-	// Same address with different case and whitespace.
+	// Same address with different case/whitespace must update the existing row,
+	// never insert a duplicate.
 	seed("dup@test.local", true, 3)
 	seed("DUP@test.local", true, 1)
 	seed(" dup@test.local", true, 2)
+	got, err := a.store.GetAccountByEmail("DUP@test.local")
+	if err != nil || got == nil {
+		t.Fatalf("load normalized account: %v (%v)", got, err)
+	}
+	if got.Email != "dup@test.local" || got.MessageCount != 2 || !got.IsPublic {
+		t.Fatalf("expected one canonical account row, got %+v", got)
+	}
 
 	a.mustOK("POST", "/auth/login", map[string]string{"username": adminUser, "password": adminPass}, "")
-	res := a.mustOK("POST", "/admin/accounts/dedupe", map[string]any{}, "")
-	if res["deleted"].(float64) != 2 {
-		t.Fatalf("expected 2 duplicates removed, got %v", res)
-	}
 	list := a.mustOK("GET", "/admin/accounts?q=dup&per_page=10", nil, "")
 	if list["total"].(float64) != 1 {
-		t.Fatalf("expected 1 account left after dedupe, got %v", list)
+		t.Fatalf("expected 1 account after case/space variants, got %v", list)
+	}
+	res := a.mustOK("POST", "/admin/accounts/dedupe", map[string]any{}, "")
+	if res["deleted"].(float64) != 0 {
+		t.Fatalf("expected no duplicates to remove, got %v", res)
 	}
 
-	// Bulk publish reports the duplicates it cleaned up first.
+	// Bulk publish on already-unique data updates the single row and reports 0 removed.
 	seed("dup2@test.local", false, 1)
 	seed("DUP2@test.local", false, 2)
 	pub := a.mustOK("PATCH", "/admin/accounts?q=dup2", map[string]any{"is_public": true}, "")
-	if pub["deduped"].(float64) != 1 {
-		t.Fatalf("expected bulk publish to report 1 removed duplicate, got %v", pub)
+	if pub["updated"].(float64) != 1 || pub["deduped"].(float64) != 0 {
+		t.Fatalf("expected 1 updated with 0 duplicates, got %v", pub)
 	}
 
 	// Fresh installs default to a 10 minute public lease.
@@ -1574,6 +1757,108 @@ func TestDedupeAndTenMinuteTTL(t *testing.T) {
 	exp := s1["expires_in"].(float64)
 	if exp < 550 || exp > 600 {
 		t.Fatalf("expected a 10 minute lease (<=600s left), got %v", exp)
+	}
+}
+
+func TestPublicSessionTTLSetting(t *testing.T) {
+	a, host, port := newApp(t)
+	seed := func(email string) {
+		acc := &store.Account{
+			Email: email, Password: testPass, Server: net.JoinHostPort(host, strconv.Itoa(port)),
+			Host: host, Port: port, Status: "valid", IsPublic: true,
+		}
+		if _, err := a.store.UpsertAccount(acc); err != nil {
+			t.Fatalf("seed %q: %v", email, err)
+		}
+	}
+	jar, _ := cookiejar.New(nil)
+	anon := &app{t: t, srv: a.srv, store: a.store, mgr: a.mgr, client: &http.Client{Jar: jar, Timeout: 30 * time.Second}}
+
+	seed("ttl-default@test.local")
+	s := anon.mustOK("POST", "/api/public/session", nil, "")
+	if exp := s["expires_in"].(float64); exp < 550 || exp > 600 {
+		t.Fatalf("expected default 10 minute lease, got %v", exp)
+	}
+	anon.mustOK("POST", "/api/public/session/"+s["token"].(string)+"/release", map[string]any{}, "")
+
+	a.mustOK("POST", "/auth/login", map[string]string{"username": adminUser, "password": adminPass}, "")
+	a.mustOK("PATCH", "/admin/settings", map[string]any{"public_session_minutes": 4320}, "")
+	seed("ttl-3d@test.local")
+	s3 := anon.mustOK("POST", "/api/public/session", nil, "")
+	want3 := float64(3 * 24 * 3600)
+	if exp := s3["expires_in"].(float64); exp < want3-10 || exp > want3 {
+		t.Fatalf("expected 3 day lease, got %v", exp)
+	}
+	anon.mustOK("POST", "/api/public/session/"+s3["token"].(string)+"/release", map[string]any{}, "")
+
+	a.mustOK("PATCH", "/admin/settings", map[string]any{"public_session_minutes": 10080}, "")
+	seed("ttl-7d@test.local")
+	s7 := anon.mustOK("POST", "/api/public/session", nil, "")
+	want7 := float64(7 * 24 * 3600)
+	if exp := s7["expires_in"].(float64); exp < want7-10 || exp > want7 {
+		t.Fatalf("expected 7 day lease, got %v", exp)
+	}
+
+	if code, _ := a.do("PATCH", "/admin/settings", map[string]any{"public_session_minutes": 43201}, ""); code != 400 {
+		t.Fatalf("expected 400 above 30 day ceiling, got %d", code)
+	}
+}
+
+func TestFreeMailMetaOnlySetting(t *testing.T) {
+	a, host, port := newApp(t)
+	appendRawInbox(t, host, port,
+		"From: Meta <security@account.meta.com>\r\nTo: "+testEmail+"\r\n"+
+			"Subject: Meta security code\r\nDate: Tue, 03 Jan 2026 10:00:00 +0000\r\n"+
+			"Message-ID: <meta-free-1@account.meta.com>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n"+
+			"Your confirmation code is 112233.\r\n")
+	acc := &store.Account{
+		Email: testEmail, Password: testPass, Server: net.JoinHostPort(host, strconv.Itoa(port)),
+		Host: host, Port: port, Status: "valid", IsPublic: true,
+	}
+	if _, err := a.store.UpsertAccount(acc); err != nil {
+		t.Fatalf("seed account: %v", err)
+	}
+	a.mustOK("POST", "/auth/login", map[string]string{"username": adminUser, "password": adminPass}, "")
+	a.mustOK("PATCH", "/admin/settings", map[string]any{"public_only_meta": true}, "")
+
+	jar, _ := cookiejar.New(nil)
+	anon := &app{t: t, srv: a.srv, store: a.store, mgr: a.mgr, client: &http.Client{Jar: jar, Timeout: 30 * time.Second}}
+	sess := anon.mustOK("POST", "/api/public/session", nil, "")
+	if sess["only_meta"] != true {
+		t.Fatalf("free-mail claim should follow public_only_meta: %v", sess)
+	}
+	tok := sess["token"].(string)
+	info := anon.mustOK("GET", "/api/public/session/"+tok, nil, "")
+	if info["only_meta"] != true {
+		t.Fatalf("public session info should expose only_meta=true: %v", info)
+	}
+	list := anon.mustOK("GET", "/api/public/session/"+tok+"/messages", nil, "")
+	if total := list["total"].(float64); total != 1 {
+		t.Fatalf("expected only the Meta message, got total=%v list=%v", total, list)
+	}
+	msgs := list["messages"].([]any)
+	if len(msgs) != 1 || msgs[0].(map[string]any)["from_addr"] != "security@account.meta.com" {
+		t.Fatalf("unexpected filtered messages: %v", msgs)
+	}
+
+	// Turning the global setting off applies immediately to the active public session.
+	a.mustOK("PATCH", "/admin/settings", map[string]any{"public_only_meta": false}, "")
+	info2 := anon.mustOK("GET", "/api/public/session/"+tok, nil, "")
+	if info2["only_meta"] != false {
+		t.Fatalf("active public session should follow the toggled setting: %v", info2)
+	}
+	all := anon.mustOK("GET", "/api/public/session/"+tok+"/messages", nil, "")
+	if total := all["total"].(float64); total < 2 {
+		t.Fatalf("expected non-Meta messages after disabling filter, got %v", all)
+	}
+	foundNonMeta := false
+	for _, raw := range all["messages"].([]any) {
+		if raw.(map[string]any)["from_addr"] == "billing@shop.test" {
+			foundNonMeta = true
+		}
+	}
+	if !foundNonMeta {
+		t.Fatalf("expected billing@shop.test to be visible after disabling filter, got %v", all)
 	}
 }
 
@@ -1654,7 +1939,7 @@ func TestAdminAccessLinkAndSingleUsePool(t *testing.T) {
 		t.Fatalf("short claim: %v", err)
 	}
 	linkAcc2 := seed("expire-admin@test.local")
-	if _, err := a.store.CreateAdminLink(linkAcc2.ID, 1200*time.Millisecond); err != nil {
+	if _, err := a.store.CreateAdminLink(linkAcc2.ID, 1200*time.Millisecond, false); err != nil {
 		t.Fatalf("short admin link: %v", err)
 	}
 	time.Sleep(2500 * time.Millisecond)
@@ -1666,6 +1951,145 @@ func TestAdminAccessLinkAndSingleUsePool(t *testing.T) {
 	}
 	if kept, err := a.store.GetAccountByEmail("expire-admin@test.local"); err != nil || kept == nil || kept.InUse {
 		t.Fatalf("expired admin link must keep + unlock the mailbox, got %v (%v)", kept, err)
+	}
+}
+
+func appendRawInbox(t *testing.T, host string, port int, raw string) {
+	t.Helper()
+	cl, err := client.DialWithDialerTLS(&net.Dialer{Timeout: 5 * time.Second},
+		net.JoinHostPort(host, fmt.Sprintf("%d", port)), &tls.Config{InsecureSkipVerify: true})
+	if err != nil {
+		t.Fatalf("dial fake imap: %v", err)
+	}
+	defer cl.Logout()
+	if err := cl.Login(testEmail, testPass); err != nil {
+		t.Fatalf("fake login: %v", err)
+	}
+	if err := cl.Append("INBOX", nil, time.Now(), litBytes([]byte(raw))); err != nil {
+		t.Fatalf("append fake mail: %v", err)
+	}
+}
+
+func TestAdminAccessLinkOnlyMeta(t *testing.T) {
+	a, host, port := newApp(t)
+
+	// One real Meta sender (subdomain), then a newer message whose display name
+	// says Meta but whose domain is not Meta. The fake server also starts with
+	// non-Meta shop.test messages.
+	appendRawInbox(t, host, port,
+		"From: Meta <security@account.meta.com>\r\nTo: "+testEmail+"\r\n"+
+			"Subject: Meta security code\r\nDate: Tue, 03 Jan 2026 10:00:00 +0000\r\n"+
+			"Message-ID: <meta-1@account.meta.com>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n"+
+			"Your confirmation code is 654321.\r\n")
+	appendRawInbox(t, host, port,
+		"From: Meta <fake@notmeta.com>\r\nTo: "+testEmail+"\r\n"+
+			"Subject: Fake Meta invoice\r\nDate: Tue, 03 Jan 2026 11:00:00 +0000\r\n"+
+			"Message-ID: <fake-1@notmeta.com>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n"+
+			"Fake Meta invoice 999.\r\n")
+
+	acc := &store.Account{
+		Email: testEmail, Password: testPass, Server: net.JoinHostPort(host, fmt.Sprintf("%d", port)),
+		Host: host, Port: port, Status: "valid", IsPublic: true,
+	}
+	if _, err := a.store.UpsertAccount(acc); err != nil {
+		t.Fatalf("seed account: %v", err)
+	}
+	seeded, err := a.store.GetAccountByEmail(testEmail)
+	if err != nil || seeded == nil {
+		t.Fatalf("load seeded account: %v", err)
+	}
+
+	a.mustOK("POST", "/auth/login", map[string]string{"username": adminUser, "password": adminPass}, "")
+	link := a.mustOK("POST", fmt.Sprintf("/admin/accounts/%d/link", seeded.ID), map[string]any{
+		"minutes": 30, "only_meta": true,
+	}, "")
+	tok, _ := link["token"].(string)
+	if tok == "" || link["only_meta"] != true {
+		t.Fatalf("unexpected Meta-only link payload: %v", link)
+	}
+
+	anonJar, _ := cookiejar.New(nil)
+	anon := &app{t: t, srv: a.srv, store: a.store, mgr: a.mgr, client: &http.Client{Jar: anonJar, Timeout: 30 * time.Second}}
+
+	info := anon.mustOK("GET", "/api/public/session/"+tok, nil, "")
+	if info["only_meta"] != true {
+		t.Fatalf("session info should expose only_meta=true: %v", info)
+	}
+
+	list := anon.mustOK("GET", "/api/public/session/"+tok+"/messages", nil, "")
+	if total := list["total"].(float64); total != 1 {
+		t.Fatalf("expected only 1 Meta message, got total=%v payload=%v", total, list)
+	}
+	msgs := list["messages"].([]any)
+	if len(msgs) != 1 {
+		t.Fatalf("expected 1 Meta envelope, got %v", msgs)
+	}
+	metaEnvelope := msgs[0].(map[string]any)
+	if metaEnvelope["from_addr"] != "security@account.meta.com" {
+		t.Fatalf("wrong Meta envelope: %v", metaEnvelope)
+	}
+	metaUID := uint32(metaEnvelope["uid"].(float64))
+
+	// Searching for the hidden message returns nothing.
+	search := anon.mustOK("GET", "/api/public/session/"+tok+"/messages?q=Fake+Meta+invoice", nil, "")
+	if search["total"].(float64) != 0 || len(search["messages"].([]any)) != 0 {
+		t.Fatalf("non-Meta search results must be hidden: %v", search)
+	}
+
+	// Find the hidden non-Meta UID through the unfiltered IMAP listing.
+	creds := imapx.Creds{Email: testEmail, Password: testPass, Host: host, Port: port}
+	all, err := imapx.ListMessages(creds, "INBOX", 5, 0, "")
+	if err != nil {
+		t.Fatalf("unfiltered list: %v", err)
+	}
+	var nonMetaUID uint32
+	for _, raw := range all["messages"].([]map[string]any) {
+		if raw["from_addr"] == "fake@notmeta.com" {
+			nonMetaUID = raw["uid"].(uint32)
+			break
+		}
+	}
+	if nonMetaUID == 0 {
+		t.Fatalf("non-Meta fixture not found in inbox: %v", all)
+	}
+	if code, _ := anon.do("GET", fmt.Sprintf("/api/public/session/%s/message/%d", tok, nonMetaUID), nil, ""); code != 404 {
+		t.Fatalf("expected hidden non-Meta message detail to 404, got %d", code)
+	}
+	if code, _ := anon.do("GET", fmt.Sprintf("/api/public/session/%s/message/%d", tok, metaUID), nil, ""); code != 200 {
+		t.Fatalf("expected Meta message detail to be readable, got %d", code)
+	}
+
+	// OTP skips the newer non-Meta message and returns the Meta code.
+	otp := anon.mustOK("GET", "/api/public/session/"+tok+"/otp", nil, "")
+	if otp["found"] != true || otp["otp"] != "654321" {
+		t.Fatalf("expected Meta OTP 654321, got %v", otp)
+	}
+	// A newer non-Meta message must not trigger wait().
+	wait := anon.mustOK("GET", fmt.Sprintf("/api/public/session/%s/wait?timeout=1&after=%d", tok, metaUID), nil, "")
+	if wait["found"] != false {
+		t.Fatalf("non-Meta message must not satisfy wait: %v", wait)
+	}
+
+	// Without only_meta the same mailbox exposes everything as before.
+	anon.mustOK("POST", "/api/public/session/"+tok+"/release", map[string]any{}, "")
+	link2 := a.mustOK("POST", fmt.Sprintf("/admin/accounts/%d/link", seeded.ID), map[string]any{"minutes": 30}, "")
+	if link2["only_meta"] != false {
+		t.Fatalf("default link must not enable only_meta: %v", link2)
+	}
+	tok2, _ := link2["token"].(string)
+	info2 := anon.mustOK("GET", "/api/public/session/"+tok2, nil, "")
+	if info2["only_meta"] != false {
+		t.Fatalf("default session must expose only_meta=false: %v", info2)
+	}
+	allList := anon.mustOK("GET", "/api/public/session/"+tok2+"/messages", nil, "")
+	foundFake := false
+	for _, raw := range allList["messages"].([]any) {
+		if raw.(map[string]any)["from_addr"] == "fake@notmeta.com" {
+			foundFake = true
+		}
+	}
+	if !foundFake {
+		t.Fatalf("default link should include non-Meta messages: %v", allList)
 	}
 }
 

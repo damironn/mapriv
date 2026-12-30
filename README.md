@@ -36,8 +36,10 @@ It checks IMAP `email:password` combos, stores the valid mailboxes in SQLite, pu
 
 **Free mail**
 - Exclusive mailbox lease per session: one mailbox cannot be handed to two callers at once.
-- Fixed TTL (`public_session_minutes`, default 10): counted from the claim. Refreshing the page or polling the API never extends it; when it runs out the public mailbox is deleted.
+- Fixed TTL (`public_session_minutes`, default 10): counted from the claim. Refreshing the page or polling the API never extends it; when it runs out the public mailbox is deleted. Configurable from admin **Settings** in minutes/hours/days (e.g. 10 minutes, 3 days, 7 days, up to 30 days).
 - Access URL `/m/<token>`: reopen the same mailbox (bookmark or share it) while its lease is still active.
+- Meta-only access links: in the admin **Link** modal, enable **Only Meta messages** to make that link expose only messages from Meta sender domains (`meta.com`, `facebook.com`, `facebookmail.com`, `fb.com`, `instagram.com`, `whatsapp.com`, including subdomains). Non-Meta messages are excluded from lists, total, search, OTP/wait, SSE and direct UID lookup (404). The session payload carries `only_meta: true`.
+- Global Meta-only free mail: the admin **Settings** toggle `public_only_meta` applies the same Meta sender filter to every free-mail claim (and takes effect immediately for active public sessions; admin access links keep their own per-link setting).
 - Single-use pool: when a lease ends (expiry, Change address, or **Delete**) the mailbox row is deleted from the database, so it never returns to the free mail pool. **Delete** removes the mailbox and its messages permanently.
 - Live inbox over Server-Sent Events (`hello`, `mail`, `expired`) with a 10 second polling fallback.
 - Newest 5 messages per page, keyword search, full message reader with sanitized HTML.
@@ -52,8 +54,9 @@ It checks IMAP `email:password` combos, stores the valid mailboxes in SQLite, pu
 - `auto_publish`: valid accounts go straight into the public pool (can be turned off).
 
 **Admin panel**
-- Accounts: filter/search, pagination, publish toggle per row, **Publish all**, **Remove duplicates**, **Copy all** (`email|password|host:port`), **Delete all**, export, single delete. Per row, **Link** generates a shareable access URL (`/m/<token>`) with a custom expiry in minutes; the link locks the mailbox while active and simply expires (the mailbox is kept) when it runs out. Publishing (`Publish all`) also removes duplicates first; the background ticker dedupes every 5 minutes.
-- Filter: paste a combo list, remove duplicates (by email / email+password / exact line), drop invalid lines, strip extra tokens (captcha, tags, spaces), then **Copy all** as clean `email:password`. Runs entirely in the browser, nothing is stored.
+- Accounts: filter/search, pagination, publish toggle per row, **Publish all**, **Remove duplicates**, **Copy all** (`email|password|host:port`), **Delete all**, export, single delete. Per row, **Link** generates a shareable access URL (`/m/<token>`) with a custom expiry in minutes/hours/days (up to 30 days); the link locks the mailbox while active and simply expires (the mailbox is kept) when it runs out. Publishing (`Publish all`) also removes duplicates first; the background ticker dedupes every 5 minutes.
+- **Publish all** safety: only valid, never-used, idle accounts are published. Used accounts (`use_count > 0`), accounts currently leased/in use (including active admin access links), retired accounts and non-valid rows are skipped and reported as `skipped`, so a deliberately unpublished/used mailbox can never leak into the free mail pool. Creating an admin access link marks that mailbox as used.
+- Filter: paste a combo list, auto-delete combos by mail domain (comma-separated extra domains; hardcoded defaults: `@libero.it`, `@live.com`, `@virgilio.it`, `@telefonica.net`, `@freenet.de`, `@t-online.de`, `@tiscali.it`, `@outlook.com`, `@msn.com`, `@hotmail.com`, `@suddenlink.net`, `@aliyun.com`, `@gotoc.cc`, `@centurylink.net`, `@windstream.net`), remove duplicates (by email / email+password / exact line), drop invalid lines, strip extra tokens (captcha, tags, spaces), then **Copy all** as clean `email:password`. Runs entirely in the browser, nothing is stored.
 - Mailbox viewer: login over IMAP, folders, search, read message, move to Trash / delete.
 - Users: create/edit/delete, role, quota, suspend, unlimited, quota reset.
 - Settings: runtime registry (see [Runtime settings](#runtime-settings)).
@@ -189,10 +192,10 @@ The base URL is whatever host serves the app. The docs page builds every URL fro
 | `GET` | `/api/public/stats` | Aggregate stats: pool size, total claims, checks run, jobs, uptime. |
 | `GET` | `/api/public/events` | Server-Sent Events stream: pushes the stats payload whenever the pool changes (drives the live counters on `/` and `/status`). |
 | `GET` | `/api/public/mailboxes` | Pool counts only (`total`, `available`, `in_use`). Never lists addresses. |
-| `POST` | `/api/public/session` | Claim a free mailbox. `429` when rate limited, `503` when the pool is empty. |
+| `POST` | `/api/public/session` | Claim a free mailbox. `429` when rate limited, `503` when the pool is empty. `only_meta: true` appears on admin access links with that option, or on every free-mail session while `public_only_meta` is enabled. |
 | `GET` | `/api/public/session/{token}` | Session info with fixed expiry; the token is also the `/m/<token>` access URL handle. |
-| `GET` | `/api/public/session/{token}/messages?q=&offset=` | Newest messages (max 5 per page) with keyword search. |
-| `GET` | `/api/public/session/{token}/message/{uid}` | Full message plus `otp`, `codes`, `links`. |
+| `GET` | `/api/public/session/{token}/messages?q=&offset=` | Newest messages (max 5 per page) with keyword search. For `only_meta` sessions only Meta senders are counted and returned. |
+| `GET` | `/api/public/session/{token}/message/{uid}` | Full message plus `otp`, `codes`, `links`. Returns 404 for non-Meta messages on an `only_meta` session. |
 | `GET` | `/api/public/session/{token}/otp?q=&after=` | Newest matching message with extracted OTP/link (single check). |
 | `GET` | `/api/public/session/{token}/wait?q=&after=&timeout=` | Long-poll up to 30 seconds for the next matching message. |
 | `GET` | `/api/public/session/{token}/events` | Server-Sent Events stream: `hello`, `mail`, `expired`. |
@@ -205,7 +208,7 @@ BASE=http://localhost:8080
 
 # 1) claim a mailbox
 curl -s -X POST "$BASE/api/public/session"
-# {"success":true,"token":"...","email":"abc@domain.tld","expires_at":"...","expires_in":899,...}
+# {"success":true,"token":"...","email":"abc@domain.tld","expires_at":"...","expires_in":599,...}
 
 # 2) note the newest uid before signing up
 curl -s "$BASE/api/public/session/$TOKEN/messages"
@@ -222,7 +225,7 @@ Notes:
 
 - There is no API key: the session token returned by `POST /api/public/session` is the capability.
 - One mailbox is tied to one active session; other callers get a different address.
-- The session TTL is fixed at claim time (`public_session_minutes`, default 10). Reads, polling and page refreshes never extend it.
+- The session TTL is fixed at claim time (`public_session_minutes`, default 10, up to 30 days). Reads, polling and page refreshes never extend it. When admin enables `public_only_meta`, the session payload reports `only_meta: true` and only Meta senders are visible.
 - Mailboxes are single-use: when a lease expires, is released or deleted, the account row is removed from the database and the pool shrinks by one.
 - Errors use `{"success":false,"error":"..."}` with HTTP `400`, `404`, `429`, `502` or `503`.
 - SSE endpoints push updates (`stats` for pool counters, `hello`/`mail`/`expired` for a mailbox session). When a proxy buffers `text/event-stream`, the web UI falls back to polling (2s for counters, 10s for the inbox) and the **Live** badge only shows while frames actually arrive.
@@ -243,7 +246,9 @@ Open the admin panel and go to **Checker**:
 Behavior:
 
 - IMAP server detection runs per domain: provider map, autoconfig/ISPDB, DNS SRV, MX, then host pattern probing. Results are cached in `imap_cache`.
-- With `auto_publish` enabled (default), valid accounts enter the public pool immediately.
+- Valid mailboxes are stored once: email addresses are trimmed and lowercased, so re-checking an existing mailbox updates its single row instead of inserting a duplicate. The database also enforces case/whitespace-insensitive uniqueness.
+- Save options: when keywords are supplied, **Save valid results** lets you choose **With keyword** and/or **Without keyword** (both on by default). Unchecked categories still appear in the live Valid results table with a `not saved` marker, but are not written to the database or auto-published.
+- With `auto_publish` enabled (default), saved valid accounts enter the public pool immediately.
 - Jobs and results are persisted in SQLite. After a restart the last job is restored and anything that was still running is marked `interrupted`.
 - The daily quota applies to non-admin users (`DEFAULT_DAILY_QUOTA`, overridable per user).
 
@@ -260,7 +265,8 @@ Editable in admin → **Settings** (stored in the `settings` table):
 | `mailbox_session_minutes` | int | `30` | `5..1440` | Idle minutes before admin mailbox viewer sessions expire. |
 | `allow_self_register` | bool | `true` | n/a | Allow sign-ups from the login page. |
 | `auto_publish` | bool | `true` | n/a | Publish valid results to the free mail pool automatically. |
-| `public_session_minutes` | int | `10` | `1..1440` | Public mailbox lease TTL in minutes (fixed from claim). |
+| `public_session_minutes` | int | `10` | `1..43200` | Public mailbox lease TTL in minutes (1 minute to 30 days; fixed from claim). |
+| `public_only_meta` | bool | `false` | n/a | Free-mail sessions only expose messages from Meta sender domains (same filter as admin access links). |
 | `public_claim_per_minute` | int | `30` | `0..10000` | Claims allowed per IP per minute (`0` = unlimited). |
 
 ---
