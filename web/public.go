@@ -1,6 +1,9 @@
 package web
 
 import (
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -65,6 +68,56 @@ func (s *Server) listSessionMessages(sess *store.MailSession, limit, offset int,
 }
 
 const maxPublicTTLMinutes = 43200 // 30 days, same ceiling as admin access links
+
+// Public free-mail gate: only a hash of the shared access key is stored in
+// settings, and the key is required only when the admin enables
+// public_require_key.
+const (
+	publicAccessKeyHashSetting = "public_access_key_hash"
+	publicAccessKeyMinLen      = 8
+	publicAccessKeyFailPerMin  = 10
+)
+
+func hashPublicAccessKey(key string) string {
+	sum := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(sum[:])
+}
+
+func (s *Server) publicAccessKeyConfigured() bool {
+	v, present, err := s.st.GetSetting(publicAccessKeyHashSetting)
+	return err == nil && present && strings.TrimSpace(v) != ""
+}
+
+func (s *Server) publicRequireKey() bool {
+	return s.st.GetSettingBool("public_require_key", false)
+}
+
+// validatePublicAccessKey returns (ok, errorMessage). When the gate is on, the
+// key is accepted through the X-Access-Key header or JSON body field "key".
+func (s *Server) validatePublicAccessKey(r *http.Request, bodyKey string) (bool, string) {
+	if !s.publicRequireKey() {
+		return true, ""
+	}
+	key := strings.TrimSpace(r.Header.Get("X-Access-Key"))
+	if key == "" {
+		key = strings.TrimSpace(bodyKey)
+	}
+	if key == "" {
+		return false, "Access key required"
+	}
+	if len(key) > 256 {
+		return false, "Invalid access key"
+	}
+	stored, present, err := s.st.GetSetting(publicAccessKeyHashSetting)
+	if err != nil || !present || strings.TrimSpace(stored) == "" {
+		return false, "Access key is not configured"
+	}
+	got := hashPublicAccessKey(key)
+	if subtle.ConstantTimeCompare([]byte(got), []byte(strings.TrimSpace(stored))) != 1 {
+		return false, "Invalid access key"
+	}
+	return true, ""
+}
 
 func (s *Server) publicTTL() time.Duration {
 	mins := s.st.GetSettingInt("public_session_minutes", 10)
@@ -182,13 +235,31 @@ func (s *Server) handlePublicMailboxes(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, err.Error())
 		return
 	}
-	ok(w, map[string]any{"total": total, "available": avail, "in_use": inUse})
+	ok(w, map[string]any{
+		"total": total, "available": avail, "in_use": inUse,
+		"require_key": s.publicRequireKey(),
+	})
 }
 
 // POST /api/public/session — claim a free mailbox (exclusive lease, no duplicates).
 func (s *Server) handlePublicSessionCreate(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Key string `json:"key"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		fail(w, 400, "Invalid request body")
+		return
+	}
 	if !s.claimLimiter.allow(clientIP(r), s.claimLimitPerMinute()) {
 		fail(w, 429, "Too many mailbox claims from this IP. Try again shortly.")
+		return
+	}
+	if allowed, msg := s.validatePublicAccessKey(r, req.Key); !allowed {
+		if !s.keyFailLimiter.allow(clientIP(r), publicAccessKeyFailPerMin) {
+			fail(w, 429, "Too many invalid access key attempts. Try again shortly.")
+			return
+		}
+		fail(w, 401, msg)
 		return
 	}
 	ttl := s.publicTTL()
@@ -393,11 +464,12 @@ func (s *Server) publicStatsData() (map[string]any, error) {
 	claimed, _ := s.st.PublicClaimCount()
 	_, _, jobsTotal, validTotal, invalidTotal, _ := s.st.JobStats()
 	return map[string]any{
-		"pool":     map[string]any{"total": total, "available": avail, "in_use": inUse},
-		"claimed":  claimed,
-		"jobs":     jobsTotal,
-		"checks":   map[string]any{"valid": validTotal, "invalid": invalidTotal, "total": validTotal + invalidTotal},
-		"uptime_s": int(time.Since(s.startedAt).Seconds()),
+		"pool":        map[string]any{"total": total, "available": avail, "in_use": inUse},
+		"claimed":     claimed,
+		"jobs":        jobsTotal,
+		"checks":      map[string]any{"valid": validTotal, "invalid": invalidTotal, "total": validTotal + invalidTotal},
+		"uptime_s":    int(time.Since(s.startedAt).Seconds()),
+		"require_key": s.publicRequireKey(),
 	}, nil
 }
 

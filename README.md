@@ -40,6 +40,7 @@ It checks IMAP `email:password` combos, stores the valid mailboxes in SQLite, pu
 - Access URL `/m/<token>`: reopen the same mailbox (bookmark or share it) while its lease is still active.
 - Meta-only access links: in the admin **Link** modal, enable **Only Meta messages** to make that link expose only messages from Meta sender domains (`meta.com`, `facebook.com`, `facebookmail.com`, `fb.com`, `instagram.com`, `whatsapp.com`, including subdomains). Non-Meta messages are excluded from lists, total, search, OTP/wait, SSE and direct UID lookup (404). The session payload carries `only_meta: true`.
 - Global Meta-only free mail: the admin **Settings** toggle `public_only_meta` applies the same Meta sender filter to every free-mail claim (and takes effect immediately for active public sessions; admin access links keep their own per-link setting).
+- Access key gate: admin **Settings** toggle `public_require_key` (default off) protects new free-mail claims. The shared key is set/rotated in the same panel (write-only, stored as a SHA-256 hash). Visitors enter it once on `/`; the browser remembers it until rotation. `POST /api/public/session` accepts the key via `X-Access-Key` header or JSON body `{"key":"..."}` when the gate is on; active sessions and `/m/<token>` links keep working without the key. Invalid key attempts are rate-limited per IP (10/min).
 - Single-use pool: when a lease ends (expiry, Change address, or **Delete**) the mailbox row is deleted from the database, so it never returns to the free mail pool. **Delete** removes the mailbox and its messages permanently.
 - Live inbox over Server-Sent Events (`hello`, `mail`, `expired`) with a 10 second polling fallback.
 - Newest 5 messages per page, keyword search, full message reader with sanitized HTML.
@@ -191,8 +192,8 @@ The base URL is whatever host serves the app. The docs page builds every URL fro
 | --- | --- | --- |
 | `GET` | `/api/public/stats` | Aggregate stats: pool size, total claims, checks run, jobs, uptime. |
 | `GET` | `/api/public/events` | Server-Sent Events stream: pushes the stats payload whenever the pool changes (drives the live counters on `/` and `/status`). |
-| `GET` | `/api/public/mailboxes` | Pool counts only (`total`, `available`, `in_use`). Never lists addresses. |
-| `POST` | `/api/public/session` | Claim a free mailbox. `429` when rate limited, `503` when the pool is empty. `only_meta: true` appears on admin access links with that option, or on every free-mail session while `public_only_meta` is enabled. |
+| `GET` | `/api/public/mailboxes` | Pool counts only (`total`, `available`, `in_use`) plus `require_key` (whether new free-mail claims need an access key). Never lists addresses. |
+| `POST` | `/api/public/session` | Claim a free mailbox. `429` when rate limited, `503` when the pool is empty, `401` when `public_require_key` is enabled and the key is missing/invalid. Send the key in `X-Access-Key` header or JSON body `{"key":"..."}`. `only_meta: true` appears on admin access links with that option, or on every free-mail session while `public_only_meta` is enabled. |
 | `GET` | `/api/public/session/{token}` | Session info with fixed expiry; the token is also the `/m/<token>` access URL handle. |
 | `GET` | `/api/public/session/{token}/messages?q=&offset=` | Newest messages (max 5 per page) with keyword search. For `only_meta` sessions only Meta senders are counted and returned. |
 | `GET` | `/api/public/session/{token}/message/{uid}` | Full message plus `otp`, `codes`, `links`. Returns 404 for non-Meta messages on an `only_meta` session. |
@@ -206,7 +207,7 @@ Quick flow:
 ```bash
 BASE=http://localhost:8080
 
-# 1) claim a mailbox
+# 1) claim a mailbox (add -H "X-Access-Key: YOUR_KEY" when public_require_key is on)
 curl -s -X POST "$BASE/api/public/session"
 # {"success":true,"token":"...","email":"abc@domain.tld","expires_at":"...","expires_in":599,...}
 
@@ -223,7 +224,7 @@ curl -s -X POST -d '{"permanent":false}' "$BASE/api/public/session/$TOKEN/releas
 
 Notes:
 
-- There is no API key: the session token returned by `POST /api/public/session` is the capability.
+- There is no mandatory API key when `public_require_key` is off: the session token returned by `POST /api/public/session` is the capability. When the admin enables the gate, new claims require the shared access key (`X-Access-Key` header or body `key`), while existing session tokens and `/m/<token>` links still work without it.
 - One mailbox is tied to one active session; other callers get a different address.
 - The session TTL is fixed at claim time (`public_session_minutes`, default 10, up to 30 days). Reads, polling and page refreshes never extend it. When admin enables `public_only_meta`, the session payload reports `only_meta: true` and only Meta senders are visible.
 - Mailboxes are single-use: when a lease expires, is released or deleted, the account row is removed from the database and the pool shrinks by one.
@@ -267,7 +268,8 @@ Editable in admin → **Settings** (stored in the `settings` table):
 | `auto_publish` | bool | `true` | n/a | Publish valid results to the free mail pool automatically. |
 | `public_session_minutes` | int | `10` | `1..43200` | Public mailbox lease TTL in minutes (1 minute to 30 days; fixed from claim). |
 | `public_only_meta` | bool | `false` | n/a | Free-mail sessions only expose messages from Meta sender domains (same filter as admin access links). |
-| `public_claim_per_minute` | int | `30` | `0..10000` | Claims allowed per IP per minute (`0` = unlimited). |
+| `public_require_key` | bool | `false` | n/a | Require a shared access key for new free-mail claims. Set/rotate it via write-only `public_access_key` in `PATCH /admin/settings` (min 8 chars; stored as SHA-256, never returned). Enabling without a configured key is rejected. |
+| `public_claim_per_minute` | int | `30` | `0..10000` | Claims allowed per IP per minute (`0` = unlimited). Invalid access-key attempts are separately capped at 10/min per IP. |
 
 ---
 

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Save } from 'lucide-react';
+import { Copy, Save } from 'lucide-react';
 import { Stat, useToast } from '../../components/ui';
 import { api } from '../../lib/api';
 import type { AppStats, SettingItem } from '../../lib/types';
@@ -14,8 +14,17 @@ const LABELS: Record<string, [string, string]> = {
   auto_publish: ['Auto publish', 'Valid results go straight to the pool'],
   public_session_minutes: ['Public session TTL', 'Free-mail lease (10 min, 3 days, 7 days, up to 30 days)'],
   public_only_meta: ['Free mail: Only Meta messages', 'Free-mail sessions only show messages from Meta sender domains'],
+  public_require_key: ['Free mail: require access key', 'Only visitors with the access key can claim a new free mailbox'],
   public_claim_per_minute: ['Claim rate limit', 'Claims per minute per IP (0 = unlimited)'],
 };
+
+function generateAccessKey(): string {
+  const bytes = new Uint8Array(24);
+  crypto.getRandomValues(bytes);
+  let binary = '';
+  for (const b of bytes) binary += String.fromCharCode(b);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
 
 type TtlUnit = 'min' | 'hour' | 'day';
 
@@ -42,16 +51,20 @@ export default function SettingsTab() {
   const [items, setItems] = useState<SettingItem[]>([]);
   const [values, setValues] = useState<Record<string, number | boolean | string>>({});
   const [ttlUnit, setTtlUnit] = useState<TtlUnit>('min');
+  const [keyConfigured, setKeyConfigured] = useState(false);
+  const [newKey, setNewKey] = useState('');
+  const [showKey, setShowKey] = useState(false);
   const [msg, setMsg] = useState('');
 
   const load = useCallback(async () => {
     try {
       const [s, st] = await Promise.all([
         api<{ stats: AppStats }>('/admin/stats'),
-        api<{ settings: SettingItem[] }>('/admin/settings'),
+        api<{ settings: SettingItem[]; public_access_key_set?: boolean }>('/admin/settings'),
       ]);
       setStats(s.stats);
       setItems(st.settings);
+      setKeyConfigured(!!st.public_access_key_set);
       const v: Record<string, number | boolean | string> = {};
       for (const it of st.settings) {
         v[it.key] = it.value === null || it.value === undefined ? '' : it.value;
@@ -84,14 +97,33 @@ export default function SettingsTab() {
       if (it.type === 'bool') body[it.key] = !!v;
       else if (v !== '' && v !== undefined) body[it.key] = Number(v);
     }
+    const key = newKey.trim();
+    if (key) body.public_access_key = key;
     try {
-      await api('/admin/settings', { method: 'PATCH', body });
-      setMsg('Saved.');
-      toast('Settings saved', 'ok');
+      const res = await api<{ public_access_key_set?: boolean }>('/admin/settings', { method: 'PATCH', body });
+      if (key) {
+        setKeyConfigured(!!res.public_access_key_set);
+        setShowKey(true);
+        setMsg('Saved. Copy the access key now — only its hash is stored and it will not be shown again after reload.');
+        toast('Access key saved', 'ok');
+      } else {
+        setMsg('Saved.');
+        toast('Settings saved', 'ok');
+      }
     } catch (err) {
       const m = err instanceof Error ? err.message : 'Failed to save';
       setMsg(m);
       toast(m, 'err');
+    }
+  };
+
+  const copyNewKey = async () => {
+    if (!newKey.trim()) return;
+    try {
+      await navigator.clipboard.writeText(newKey.trim());
+      toast('Access key copied', 'ok');
+    } catch {
+      toast('Copy failed', 'err');
     }
   };
 
@@ -168,6 +200,59 @@ export default function SettingsTab() {
                     </select>
                   </div>
                 </label>
+              </div>
+            );
+          }
+          if (it.key === 'public_require_key') {
+            return (
+              <div key={it.key} className="flex flex-col gap-2.5 rounded-lg border border-line p-3">
+                <label className="flex items-start gap-2.5 text-[13px] text-muted">
+                  <input
+                    type="checkbox"
+                    className="mt-0.5"
+                    checked={!!values[it.key]}
+                    onChange={(e) => setValues({ ...values, [it.key]: e.target.checked })}
+                  />
+                  <span>
+                    <b className="text-ink">{label}</b>
+                    <br />
+                    <span className="text-xs text-dim">{hint}</span>
+                  </span>
+                </label>
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type={showKey ? 'text' : 'password'}
+                    className={cn(inputCls, 'flex-1 min-w-[220px] max-w-[440px] font-mono text-[12px]')}
+                    placeholder={keyConfigured ? 'Leave blank to keep current key' : 'Enter access key or generate one'}
+                    value={newKey}
+                    onChange={(e) => setNewKey(e.target.value)}
+                    autoComplete="new-password"
+                    aria-label="Free mail access key"
+                  />
+                  <button
+                    type="button"
+                    className={btn('default', 'sm')}
+                    onClick={() => {
+                      setNewKey(generateAccessKey());
+                      setShowKey(true);
+                    }}
+                  >
+                    Generate
+                  </button>
+                  <button type="button" className={btn('default', 'sm')} onClick={() => setShowKey((v) => !v)}>
+                    {showKey ? 'Hide' : 'Show'}
+                  </button>
+                  {newKey.trim() && (
+                    <button type="button" className={btn('default', 'sm')} onClick={copyNewKey}>
+                      <Copy size={13} /> Copy
+                    </button>
+                  )}
+                </div>
+                <span className="text-[11.5px] text-dim">
+                  {keyConfigured ? 'Access key configured (stored hashed).' : 'Access key not set.'}
+                  {newKey.trim() ? ' New key will replace the current one when you save.' : ''}
+                  {' '}Minimum 8 characters; generate a random key for best security.
+                </span>
               </div>
             );
           }

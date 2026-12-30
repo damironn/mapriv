@@ -25,16 +25,17 @@ import (
 var assets embed.FS
 
 type Server struct {
-	st           *store.Store
-	mgr          *checkrun.Manager
-	mb           *mailboxSessions
-	Env          Env
-	mux          *http.ServeMux
-	assetVer     string
-	claimLimiter *rateLimiter
-	loginGuard   *loginGuard
-	adminPath    string
-	startedAt    time.Time
+	st             *store.Store
+	mgr            *checkrun.Manager
+	mb             *mailboxSessions
+	Env            Env
+	mux            *http.ServeMux
+	assetVer       string
+	claimLimiter   *rateLimiter
+	keyFailLimiter *rateLimiter
+	loginGuard     *loginGuard
+	adminPath      string
+	startedAt      time.Time
 }
 
 type Env struct {
@@ -48,7 +49,8 @@ type Env struct {
 func New(st *store.Store, mgr *checkrun.Manager, env Env) *Server {
 	s := &Server{st: st, mgr: mgr, mb: newMailboxSessions(st), Env: env,
 		mux: http.NewServeMux(), assetVer: randToken(4), claimLimiter: newRateLimiter(),
-		loginGuard: newLoginGuard(5, 15*time.Minute), adminPath: normalizeAdminPath(env.AdminPath),
+		keyFailLimiter: newRateLimiter(),
+		loginGuard:     newLoginGuard(5, 15*time.Minute), adminPath: normalizeAdminPath(env.AdminPath),
 		startedAt: time.Now()}
 	s.routes()
 	log.Printf("admin panel page: %s", s.adminPath)

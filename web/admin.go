@@ -26,6 +26,7 @@ var settingRegistry = map[string]settingMeta{
 	"auto_publish":            {Type: "bool"},
 	"public_session_minutes":  {Type: "int", Min: 1, Max: 43200},
 	"public_only_meta":        {Type: "bool"},
+	"public_require_key":      {Type: "bool"},
 	"public_claim_per_minute": {Type: "int", Min: 0, Max: 10000},
 }
 
@@ -266,7 +267,8 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) settingItems() []map[string]any {
 	order := []string{"default_daily_quota", "max_threads", "mailbox_session_minutes",
-		"allow_self_register", "auto_publish", "public_session_minutes", "public_only_meta", "public_claim_per_minute"}
+		"allow_self_register", "auto_publish", "public_session_minutes", "public_only_meta",
+		"public_require_key", "public_claim_per_minute"}
 	defaults := map[string]any{
 		"default_daily_quota":     s.Env.DefaultDailyQuota,
 		"max_threads":             10,
@@ -275,6 +277,7 @@ func (s *Server) settingItems() []map[string]any {
 		"auto_publish":            true,
 		"public_session_minutes":  10,
 		"public_only_meta":        false,
+		"public_require_key":      false,
 		"public_claim_per_minute": 30,
 	}
 	items := make([]map[string]any, 0, len(order))
@@ -309,7 +312,10 @@ func (s *Server) settingItems() []map[string]any {
 }
 
 func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
-	ok(w, map[string]any{"settings": s.settingItems()})
+	ok(w, map[string]any{
+		"settings":              s.settingItems(),
+		"public_access_key_set": s.publicAccessKeyConfigured(),
+	})
 }
 
 func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
@@ -318,8 +324,45 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "Invalid request body")
 		return
 	}
+
+	// The access key is write-only: clients send a new key in public_access_key,
+	// and only its SHA-256 hash is stored. An omitted/blank field keeps the
+	// existing key; a non-empty field rotates it.
+	newKey := ""
+	if raw, exists := data["public_access_key"]; exists {
+		str, isStr := raw.(string)
+		if !isStr {
+			fail(w, 400, "public_access_key must be string")
+			return
+		}
+		newKey = strings.TrimSpace(str)
+		if newKey != "" {
+			if len(newKey) < publicAccessKeyMinLen {
+				fail(w, 400, "public_access_key must be at least 8 characters")
+				return
+			}
+			if len(newKey) > 256 {
+				fail(w, 400, "public_access_key is too long")
+				return
+			}
+		}
+	}
+	requireKey := s.st.GetSettingBool("public_require_key", false)
+	if raw, exists := data["public_require_key"]; exists {
+		requireKey = toBool(raw)
+	}
+	if requireKey && newKey == "" && !s.publicAccessKeyConfigured() {
+		fail(w, 400, "Set an access key before requiring it")
+		return
+	}
+
+	type settingUpdate struct{ key, value string }
+	updates := make([]settingUpdate, 0, len(data)+1)
 	updated := []string{}
 	for key, raw := range data {
+		if key == "public_access_key" {
+			continue
+		}
 		meta, exists := settingRegistry[key]
 		if !exists {
 			continue
@@ -338,10 +381,7 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 				fail(w, 400, key+" must be <= max")
 				return
 			}
-			if err := s.st.SetSetting(key, strconv.Itoa(n)); err != nil {
-				fail(w, 500, err.Error())
-				return
-			}
+			updates = append(updates, settingUpdate{key, strconv.Itoa(n)})
 			updated = append(updated, key)
 		} else {
 			v := toBool(raw)
@@ -349,14 +389,24 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 			if v {
 				val = "true"
 			}
-			if err := s.st.SetSetting(key, val); err != nil {
-				fail(w, 500, err.Error())
-				return
-			}
+			updates = append(updates, settingUpdate{key, val})
 			updated = append(updated, key)
 		}
 	}
-	ok(w, map[string]any{"updated": updated})
+	if newKey != "" {
+		updates = append(updates, settingUpdate{publicAccessKeyHashSetting, hashPublicAccessKey(newKey)})
+		updated = append(updated, "public_access_key")
+	}
+	for _, u := range updates {
+		if err := s.st.SetSetting(u.key, u.value); err != nil {
+			fail(w, 500, err.Error())
+			return
+		}
+	}
+	ok(w, map[string]any{
+		"updated":               updated,
+		"public_access_key_set": s.publicAccessKeyConfigured(),
+	})
 }
 
 func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request) {

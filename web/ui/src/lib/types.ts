@@ -162,4 +162,5 @@ export interface PublicStats {
   jobs: number;
   checks: { valid: number; invalid: number; total: number };
   uptime_s: number;
+  require_key?: boolean;
 }

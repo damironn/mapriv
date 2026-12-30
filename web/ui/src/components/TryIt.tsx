@@ -39,6 +39,12 @@ export default function TryIt({
     setError('');
     setResult(null);
     try {
+      let accessKey = '';
+      try {
+        accessKey = (localStorage.getItem('mapriv_access_key') || '').trim();
+      } catch {
+        accessKey = '';
+      }
       let token = '';
       if (path.includes('{token}')) {
         try {
@@ -52,7 +58,9 @@ export default function TryIt({
           valid = check.ok;
         }
         if (!valid) {
-          const claim = await fetch('/api/public/session', { method: 'POST' });
+          const claimHeaders: Record<string, string> = { Accept: 'application/json' };
+          if (accessKey) claimHeaders['X-Access-Key'] = accessKey;
+          const claim = await fetch('/api/public/session', { method: 'POST', headers: claimHeaders });
           const data = (await claim.json().catch(() => null)) as { token?: string; error?: string } | null;
           if (!claim.ok || !data?.token) throw new Error(data?.error || 'Could not claim a mailbox');
           token = data.token;
@@ -81,9 +89,11 @@ export default function TryIt({
       const query = q.toString();
       const full = url + (query ? '?' + query : '');
 
-      const init: RequestInit = { method, headers: { Accept: 'application/json' } };
+      const headers: Record<string, string> = { Accept: 'application/json' };
+      if (accessKey) headers['X-Access-Key'] = accessKey;
+      const init: RequestInit = { method, headers };
       if (method === 'POST') {
-        init.headers = { Accept: 'application/json', 'Content-Type': 'application/json' };
+        headers['Content-Type'] = 'application/json';
         init.body = path.endsWith('/release') ? JSON.stringify({ permanent: false }) : '{}';
       }
 

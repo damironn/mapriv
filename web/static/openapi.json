@@ -2,7 +2,7 @@
   "openapi": "3.0.3",
   "info": {
     "title": "Mapriv Free Mail API",
-    "version": "1.5.0",
+    "version": "1.6.0",
     "description": "Klaim mailbox publik hasil checker (lease eksklusif per sesi, sekali pakai), baca pesan, tunggu email masuk (long-poll), dan ambil OTP / link verifikasi. Semua data mailbox berasal dari akun valid yang otomatis dipublikasikan."
   },
   "servers": [
@@ -31,7 +31,7 @@
           "Pool"
         ],
         "summary": "Statistik pool",
-        "description": "Jumlah mailbox publik (total, available, in_use). Tidak pernah mengembalikan daftar alamat atau slug.",
+        "description": "Jumlah mailbox publik (total, available, in_use) dan require_key (true bila klaim free mail baru wajib memakai access key dari setting admin public_require_key). Tidak pernah mengembalikan daftar alamat atau slug.",
         "responses": {
           "200": {
             "description": "Statistik pool",
@@ -52,8 +52,45 @@
           "Session"
         ],
         "summary": "Klaim satu mailbox (eksklusif)",
-        "description": "Mengambil satu mailbox publik yang sedang tidak dipakai dan membuat sesi. Mailbox yang sama tidak akan diberikan ke pemanggil lain selama sesi aktif. Dibatasi public_claim_per_minute per IP (default 30); pool kosong → 503. TTL diatur lewat setting admin public_session_minutes (default 10 menit, maks 30 hari). Jika admin mengaktifkan public_only_meta, sesi publik hanya menampilkan pesan dari domain Meta dan payload membawa only_meta=true.",
+        "description": "Mengambil satu mailbox publik yang sedang tidak dipakai dan membuat sesi. Mailbox yang sama tidak akan diberikan ke pemanggil lain selama sesi aktif. Dibatasi public_claim_per_minute per IP (default 30); pool kosong → 503. TTL diatur lewat setting admin public_session_minutes (default 10 menit, maks 30 hari). Jika admin mengaktifkan public_only_meta, sesi publik hanya menampilkan pesan dari domain Meta dan payload membawa only_meta=true. Jika admin mengaktifkan public_require_key, klaim baru wajib menyertakan access key lewat header X-Access-Key atau field JSON key; key salah/tidak ada → 401 dan percobaan gagal dibatasi 10/menit per IP. Sesi aktif dan link /m/<token> tidak memerlukan key.",
+        "parameters": [
+          {
+            "name": "X-Access-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Access key free mail (wajib saat public_require_key aktif; alternatif field JSON key)"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "key": {
+                    "type": "string",
+                    "description": "Access key free mail (alternatif header X-Access-Key)"
+                  }
+                }
+              }
+            }
+          }
+        },
         "responses": {
+          "401": {
+            "description": "Access key tidak ada/tidak valid saat public_require_key aktif",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
           "200": {
             "description": "Sesi baru",
             "content": {
@@ -539,6 +576,10 @@
           "in_use": {
             "type": "integer",
             "description": "Sedang dipegang sesi"
+          },
+          "require_key": {
+            "type": "boolean",
+            "description": "true bila klaim free mail baru wajib access key (setting admin public_require_key)"
           }
         }
       },
@@ -830,6 +871,10 @@
           },
           "uptime_s": {
             "type": "integer"
+          },
+          "require_key": {
+            "type": "boolean",
+            "description": "true bila klaim free mail baru wajib access key (setting admin public_require_key)"
           }
         }
       }

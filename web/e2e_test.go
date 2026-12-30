@@ -1382,6 +1382,176 @@ func TestCheckerSaveOptions(t *testing.T) {
 	_ = st
 }
 
+func TestFreeMailAccessKeyGate(t *testing.T) {
+	a, host, port := newApp(t)
+	seed := func(email string, public bool) *store.Account {
+		acc := &store.Account{
+			Email: email, Password: testPass, Server: net.JoinHostPort(host, strconv.Itoa(port)),
+			Host: host, Port: port, Status: "valid", IsPublic: public,
+		}
+		if _, err := a.store.UpsertAccount(acc); err != nil {
+			t.Fatalf("seed %q: %v", email, err)
+		}
+		got, err := a.store.GetAccountByEmail(email)
+		if err != nil || got == nil {
+			t.Fatalf("load seeded %q: %v", email, err)
+		}
+		return got
+	}
+	for _, email := range []string{
+		"key1@test.local", "key2@test.local", "key3@test.local", "key4@test.local", "key5@test.local",
+	} {
+		seed(email, true)
+	}
+	linkAcc := seed("admin-link@test.local", false)
+
+	anonJar, _ := cookiejar.New(nil)
+	anon := &app{t: t, srv: a.srv, store: a.store, mgr: a.mgr,
+		client: &http.Client{Jar: anonJar, Timeout: 30 * time.Second}}
+
+	// Gate is off by default: claim works without a key, and an active session
+	// can be opened without one.
+	if pub := anon.mustOK("GET", "/api/public/mailboxes", nil, ""); pub["require_key"] != false {
+		t.Fatalf("expected require_key=false by default, got %v", pub)
+	}
+	if st := anon.mustOK("GET", "/api/public/stats", nil, ""); st["require_key"] != false {
+		t.Fatalf("expected stats require_key=false by default, got %v", st)
+	}
+	s := anon.mustOK("POST", "/api/public/session", nil, "")
+	anon.mustOK("GET", "/api/public/session/"+s["token"].(string), nil, "")
+	anon.mustOK("POST", "/api/public/session/"+s["token"].(string)+"/release", map[string]any{"permanent": false}, "")
+
+	a.mustOK("POST", "/auth/login", map[string]string{"username": adminUser, "password": adminPass}, "")
+
+	// Cannot enable the gate without a configured key, and keys are hashed and
+	// never returned by settings responses.
+	if code, _ := a.do("PATCH", "/admin/settings", map[string]any{"public_require_key": true}, ""); code != 400 {
+		t.Fatalf("expected 400 enabling gate without key, got %d", code)
+	}
+	if code, _ := a.do("PATCH", "/admin/settings", map[string]any{"public_access_key": "short"}, ""); code != 400 {
+		t.Fatalf("expected 400 for too-short access key, got %d", code)
+	}
+	key := "super-secret-key-123"
+	upd := a.mustOK("PATCH", "/admin/settings", map[string]any{"public_access_key": key}, "")
+	if upd["public_access_key_set"] != true {
+		t.Fatalf("expected public_access_key_set=true, got %v", upd)
+	}
+	if strings.Contains(fmt.Sprint(upd), key) {
+		t.Fatalf("settings update leaked access key: %v", upd)
+	}
+	settings := a.mustOK("GET", "/admin/settings", nil, "")
+	if settings["public_access_key_set"] != true {
+		t.Fatalf("expected public_access_key_set=true on GET, got %v", settings)
+	}
+	if strings.Contains(fmt.Sprint(settings), key) || strings.Contains(fmt.Sprint(settings), "public_access_key_hash") {
+		t.Fatalf("settings GET leaked key/hash: %v", settings)
+	}
+
+	a.mustOK("PATCH", "/admin/settings", map[string]any{"public_require_key": true}, "")
+	if pub := anon.mustOK("GET", "/api/public/mailboxes", nil, ""); pub["require_key"] != true {
+		t.Fatalf("expected require_key=true, got %v", pub)
+	}
+	if st := anon.mustOK("GET", "/api/public/stats", nil, ""); st["require_key"] != true {
+		t.Fatalf("expected stats require_key=true, got %v", st)
+	}
+
+	claimHeader := func(accessKey string) (int, map[string]any) {
+		t.Helper()
+		req, err := http.NewRequest("POST", anon.srv.URL+"/api/public/session", strings.NewReader("{}"))
+		if err != nil {
+			t.Fatalf("new request: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Access-Key", accessKey)
+		resp, err := anon.client.Do(req)
+		if err != nil {
+			t.Fatalf("claim with header: %v", err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+
+	// Missing, wrong header and wrong body keys are rejected with 401.
+	if code, out := anon.do("POST", "/api/public/session", nil, ""); code != 401 || out["error"] != "Access key required" {
+		t.Fatalf("expected 401 access key required, got %d %v", code, out)
+	}
+	if code, _ := claimHeader("wrong-key"); code != 401 {
+		t.Fatalf("expected 401 for wrong header key, got %d", code)
+	}
+	if code, _ := anon.do("POST", "/api/public/session", map[string]string{"key": "wrong-key"}, ""); code != 401 {
+		t.Fatalf("expected 401 for wrong body key, got %d", code)
+	}
+
+	// Valid key via header; active session still works without the key.
+	code, out := claimHeader(key)
+	if code != 200 || out["token"] == nil {
+		t.Fatalf("expected claim with valid header key, got %d %v", code, out)
+	}
+	anon.mustOK("GET", "/api/public/session/"+out["token"].(string), nil, "")
+	anon.mustOK("POST", "/api/public/session/"+out["token"].(string)+"/release", map[string]any{"permanent": false}, "")
+
+	// Valid key via JSON body.
+	s2 := anon.mustOK("POST", "/api/public/session", map[string]string{"key": key}, "")
+	anon.mustOK("POST", "/api/public/session/"+s2["token"].(string)+"/release", map[string]any{"permanent": false}, "")
+
+	// Admin access links are not blocked by the free-mail key gate.
+	link, err := a.store.CreateAdminLink(linkAcc.ID, 30*time.Minute, false)
+	if err != nil || link == nil {
+		t.Fatalf("create admin link: %v", err)
+	}
+	anon.mustOK("GET", "/api/public/session/"+link.Token, nil, "")
+
+	// Rotating the key invalidates the old key immediately for new claims.
+	newKey := "rotated-secret-key-456"
+	a.mustOK("PATCH", "/admin/settings", map[string]any{"public_access_key": newKey}, "")
+	if code, _ := claimHeader(key); code != 401 {
+		t.Fatalf("expected old key to be rejected after rotation, got %d", code)
+	}
+	s3 := anon.mustOK("POST", "/api/public/session", map[string]string{"key": newKey}, "")
+	anon.mustOK("POST", "/api/public/session/"+s3["token"].(string)+"/release", map[string]any{"permanent": false}, "")
+
+	// Turning the gate off restores keyless claims.
+	a.mustOK("PATCH", "/admin/settings", map[string]any{"public_require_key": false}, "")
+	if pub := anon.mustOK("GET", "/api/public/mailboxes", nil, ""); pub["require_key"] != false {
+		t.Fatalf("expected require_key=false after disabling, got %v", pub)
+	}
+	s4 := anon.mustOK("POST", "/api/public/session", nil, "")
+	_ = s4
+}
+
+func TestFreeMailAccessKeyRateLimit(t *testing.T) {
+	a, host, port := newApp(t)
+	if _, err := a.store.UpsertAccount(&store.Account{
+		Email: "rate-limit@test.local", Password: testPass,
+		Server: net.JoinHostPort(host, strconv.Itoa(port)),
+		Host:   host, Port: port, Status: "valid", IsPublic: true,
+	}); err != nil {
+		t.Fatalf("seed account: %v", err)
+	}
+	a.mustOK("POST", "/auth/login", map[string]string{"username": adminUser, "password": adminPass}, "")
+	key := "rate-limit-secret-key"
+	a.mustOK("PATCH", "/admin/settings", map[string]any{"public_access_key": key, "public_require_key": true}, "")
+
+	jar, _ := cookiejar.New(nil)
+	anon := &app{t: t, srv: a.srv, store: a.store, mgr: a.mgr,
+		client: &http.Client{Jar: jar, Timeout: 30 * time.Second}}
+	for i := range publicAccessKeyFailPerMin {
+		if code, _ := anon.do("POST", "/api/public/session", map[string]string{"key": "wrong-key"}, ""); code != 401 {
+			t.Fatalf("attempt %d: expected 401, got %d", i+1, code)
+		}
+	}
+	if code, _ := anon.do("POST", "/api/public/session", map[string]string{"key": "wrong-key"}, ""); code != 429 {
+		t.Fatalf("expected 429 after invalid key attempts, got %d", code)
+	}
+	// A valid key is still accepted after failed attempts.
+	s := anon.mustOK("POST", "/api/public/session", map[string]string{"key": key}, "")
+	if s["token"] == nil {
+		t.Fatalf("expected valid key claim, got %v", s)
+	}
+}
+
 func TestBulkPublishSkipsUsedAndInUseAccounts(t *testing.T) {
 	a, host, port := newApp(t)
 	seed := func(email, status string) *store.Account {

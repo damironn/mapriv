@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Copy, Inbox, Link2, Mail, RefreshCw, Shuffle, Trash2 } from 'lucide-react';
+import { Copy, Inbox, Link2, Lock, Mail, RefreshCw, Shuffle, Trash2 } from 'lucide-react';
 import { useNavigate, useParams } from 'react-router-dom';
 import EmailReader from '../components/EmailReader';
 import { Empty, Topbar, useToast } from '../components/ui';
@@ -10,7 +10,25 @@ import { cn, copyText, fmtDate } from '../lib/utils';
 
 const STORE_KEY = 'mapriv_session';
 const OWNER_KEY = 'mapriv_owner';
+const KEY_STORE_KEY = 'mapriv_access_key';
 const REFRESH_SEC = 10;
+
+function readStoredAccessKey(): string {
+  try {
+    return (localStorage.getItem(KEY_STORE_KEY) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+function writeStoredAccessKey(key: string) {
+  try {
+    if (key) localStorage.setItem(KEY_STORE_KEY, key);
+    else localStorage.removeItem(KEY_STORE_KEY);
+  } catch {
+    /* private mode */
+  }
+}
 
 // Human countdown: days/hours for long leases, mm:ss for the last hour.
 function fmtLeft(sec: number): string {
@@ -36,7 +54,11 @@ export default function FreeMail() {
     document.title = 'Mapriv · Free Mail';
   }, []);
   const [session, setSession] = useState<PublicSession | null>(null);
-  const [addrState, setAddrState] = useState<'loading' | 'ready' | 'empty'>('loading');
+  const [addrState, setAddrState] = useState<'loading' | 'ready' | 'empty' | 'locked'>('loading');
+  const [keyInput, setKeyInput] = useState('');
+  const [keyError, setKeyError] = useState('');
+  const [keyBusy, setKeyBusy] = useState(false);
+  const [keyPrompt, setKeyPrompt] = useState(false);
   const [messages, setMessages] = useState<Envelope[]>([]);
   const [total, setTotal] = useState(0);
   const [search, setSearch] = useState('');
@@ -125,26 +147,60 @@ export default function FreeMail() {
   );
 
   const claimNew = useCallback(
-    async (releaseOld = true) => {
+    async (releaseOld = true, providedKey?: string) => {
       const oldToken = sessionRef.current?.token;
+      const storedKey = providedKey === undefined ? readStoredAccessKey() : '';
+      const key = providedKey !== undefined ? providedKey.trim() : storedKey;
+      const body = key ? { key } : {};
       setAddrState('loading');
       let s: PublicSession | null = null;
       let lastErr: unknown = null;
+      const tryClaim = () => api<PublicSession>('/api/public/session', { method: 'POST', body });
       try {
-        s = await api<PublicSession>('/api/public/session', { method: 'POST', body: {} });
+        s = await tryClaim();
       } catch (err) {
         lastErr = err;
-        if (oldToken && releaseOld) {
+        const keyErr = err instanceof ApiError && err.status === 401;
+        if (oldToken && releaseOld && !keyErr) {
           // Pool may be empty because we still hold the old address: release it and retry once.
           await releaseSession(oldToken);
           try {
-            s = await api<PublicSession>('/api/public/session', { method: 'POST', body: {} });
+            s = await tryClaim();
           } catch (err2) {
             lastErr = err2;
           }
         }
       }
       if (!s) {
+        const keyErr = lastErr instanceof ApiError && lastErr.status === 401;
+        if (keyErr) {
+          if (providedKey === undefined) writeStoredAccessKey('');
+          setKeyError(
+            providedKey !== undefined
+              ? 'Invalid access key'
+              : storedKey
+                ? 'Access key is invalid or was rotated'
+                : 'Enter the access key to claim a mailbox',
+          );
+          if (oldToken) {
+            // Keep the current mailbox when only the new claim was denied.
+            setAddrState('ready');
+            setKeyPrompt(true);
+            toast('Access key required to change address', 'err');
+          } else {
+            sessionRef.current = null;
+            setSession(null);
+            setAddrState('locked');
+            setMessages([]);
+            setTotal(0);
+            try {
+              localStorage.removeItem(STORE_KEY);
+            } catch {
+              /* ignore */
+            }
+          }
+          return;
+        }
         sessionRef.current = null;
         setSession(null);
         setAddrState('empty');
@@ -158,6 +214,10 @@ export default function FreeMail() {
         if (lastErr instanceof Error) toast(lastErr.message, 'err');
         return;
       }
+      if (providedKey !== undefined && providedKey.trim()) writeStoredAccessKey(providedKey.trim());
+      setKeyError('');
+      setKeyInput('');
+      setKeyPrompt(false);
       if (oldToken && releaseOld && oldToken !== s.token) await releaseSession(oldToken);
       applySession(s);
       setMessages([]);
@@ -168,6 +228,21 @@ export default function FreeMail() {
     },
     [applySession, releaseSession, loadMessages, toast],
   );
+
+  const submitAccessKey = async (releaseOld = false) => {
+    const key = keyInput.trim();
+    if (!key) {
+      setKeyError('Enter the access key');
+      return;
+    }
+    setKeyBusy(true);
+    setKeyError('');
+    try {
+      await claimNew(releaseOld, key);
+    } finally {
+      setKeyBusy(false);
+    }
+  };
 
   // First load: resume stored session, else claim a new mailbox.
   useEffect(() => {
@@ -209,7 +284,22 @@ export default function FreeMail() {
           }
         }
       }
-      if (!cancelled) await claimNew(false);
+      if (!cancelled) {
+        let needKey = false;
+        try {
+          const cfg = await api<{ require_key?: boolean }>('/api/public/mailboxes');
+          needKey = !!cfg.require_key;
+        } catch {
+          /* fall through to the claim attempt */
+        }
+        if (cancelled) return;
+        if (needKey && !readStoredAccessKey()) {
+          setKeyError('');
+          setAddrState('locked');
+          return;
+        }
+        await claimNew(false);
+      }
     })();
     return () => {
       cancelled = true;
@@ -396,6 +486,87 @@ export default function FreeMail() {
       />
 
       <main className="max-w-[860px] mx-auto px-3.5 sm:px-5 pt-5 sm:pt-6 pb-16">
+        {addrState === 'locked' ? (
+          <section className={cn(cardCls, 'px-5 py-6 max-w-[560px] mx-auto')}>
+            <div className="flex items-center gap-2 text-accent2 font-bold text-base">
+              <Lock size={18} /> Free mail is protected
+            </div>
+            <p className="text-xs text-dim mt-2 mb-4">
+              Enter the access key to claim a free mailbox. Ask the administrator if you don't have one.
+            </p>
+            <div className="flex flex-col sm:flex-row gap-2">
+              <input
+                type="password"
+                className={inputCls}
+                placeholder="Access key"
+                value={keyInput}
+                onChange={(e) => {
+                  setKeyInput(e.target.value);
+                  if (keyError) setKeyError('');
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void submitAccessKey(false);
+                }}
+                autoComplete="off"
+                autoFocus
+                aria-label="Access key"
+              />
+              <button
+                type="button"
+                className={btn('primary')}
+                onClick={() => void submitAccessKey(false)}
+                disabled={keyBusy || !keyInput.trim()}
+              >
+                {keyBusy ? 'Checking...' : 'Unlock free mail'}
+              </button>
+            </div>
+            {keyError && <div className="text-xs text-bad mt-2.5">{keyError}</div>}
+          </section>
+        ) : (
+          <>
+        {keyPrompt && session && (
+          <section className={cn(cardCls, 'px-4 py-3 mb-3.5')}>
+            <div className="flex flex-col sm:flex-row gap-2 sm:items-center">
+              <span className="text-xs text-warn font-semibold inline-flex items-center gap-1.5 sm:mr-1">
+                <Lock size={14} /> Access key required to change address
+              </span>
+              <input
+                type="password"
+                className={cn(inputCls, 'flex-1 max-w-[300px] py-1.5')}
+                placeholder="Access key"
+                value={keyInput}
+                onChange={(e) => {
+                  setKeyInput(e.target.value);
+                  if (keyError) setKeyError('');
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void submitAccessKey(true);
+                }}
+                autoComplete="off"
+                aria-label="Access key"
+              />
+              <button
+                type="button"
+                className={btn('primary', 'sm')}
+                onClick={() => void submitAccessKey(true)}
+                disabled={keyBusy || !keyInput.trim()}
+              >
+                {keyBusy ? 'Checking...' : 'Unlock'}
+              </button>
+              <button
+                type="button"
+                className={btn('ghost', 'sm')}
+                onClick={() => {
+                  setKeyPrompt(false);
+                  setKeyError('');
+                }}
+              >
+                Cancel
+              </button>
+            </div>
+            {keyError && <div className="text-xs text-bad mt-2">{keyError}</div>}
+          </section>
+        )}
         {/* Address card */}
         <section className={cn(cardCls, 'px-4 sm:px-5 py-4 mb-3.5')}>
           <div className="flex items-start justify-between gap-3.5 flex-wrap">
@@ -536,6 +707,8 @@ export default function FreeMail() {
             </div>
           )}
         </section>
+          </>
+        )}
 
         <section className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 mt-3.5">
           {(
@@ -559,7 +732,7 @@ export default function FreeMail() {
           <h2 className="text-[15px] font-bold mb-2.5">How it works</h2>
           <ol className="grid sm:grid-cols-3 gap-2.5 list-none p-0 m-0">
             {[
-              ['1', 'Pick an address', 'A mailbox is claimed for you automatically when this page opens.'],
+              ['1', 'Pick an address', 'Enter the access key when required, then a mailbox is claimed automatically.'],
               ['2', 'Sign up anywhere', 'Use the address on any site that sends a verification mail.'],
               ['3', 'Read it or use the API', 'Open the message here, or pull the OTP and link with one request.'],
             ].map(([n, title, text]) => (

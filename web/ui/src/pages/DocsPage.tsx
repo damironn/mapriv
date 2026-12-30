@@ -299,7 +299,7 @@ export default function DocsPage() {
               <Endpoint
                 method="POST"
                 path="/api/public/session"
-                desc="Claim one free mailbox. Rate limit: public_claim_per_minute per IP (default 30). TTL: public_session_minutes (default 10 minutes, max 30 days)."
+                desc={'Claim one free mailbox. Rate limit: public_claim_per_minute per IP (default 30). TTL: public_session_minutes (default 10 minutes, max 30 days). When admin enables public_require_key, send the shared key via X-Access-Key header or JSON body {"key":"..."}.'}
                 response={`{
   "success": true,
   "token": "8be151c29d0f7a3de14e8fe8",
@@ -309,7 +309,7 @@ export default function DocsPage() {
   "available": 12,
   "endpoints": { "messages": "/api/public/session/8be151.../messages", ... }
 }`}
-                note="429 = rate limited · 503 = pool empty · only_meta follows admin setting public_only_meta"
+                note="401 = access key required/invalid when public_require_key is on · 429 = rate limited · 503 = pool empty · only_meta follows admin setting public_only_meta"
               />
               <Endpoint
                 method="GET"
