@@ -29,6 +29,7 @@ It checks IMAP `email:password` combos, stores the valid mailboxes in SQLite, pu
 - [Operations and security](#operations-and-security)
 - [Project layout](#project-layout)
 - [Tools and examples](#tools-and-examples)
+- [Star history](#star-history)
 
 ---
 
@@ -451,6 +452,18 @@ Subcommands: `claim`, `messages`, `wait`, `otp`, `info`, `release`, `register`.
 go run ./cmd/setpass -user admin -pass 'new-password'   # reset a password
 go run ./cmd/fakeimap -addr 127.0.0.1:1993             # demo IMAP server
 ```
+
+---
+
+## Star history
+
+<a href="https://star-history.com/#damironn/mapriv&Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=damironn/mapriv&type=Date&theme=dark" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=damironn/mapriv&type=Date" />
+    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=damironn/mapriv&type=Date" />
+  </picture>
+</a>
 
 ---
 
