@@ -190,6 +190,155 @@ func (s *Store) CreateAdminLink(accountID int64, ttl time.Duration, onlyMeta boo
 		ExpiresAt: expS, Client: "admin", Kind: SessionAdmin, OnlyMeta: onlyMeta, Account: acc}, nil
 }
 
+// UpdateAdminLink changes the expiry and/or Only Meta flag of an active admin
+// access link while keeping its token (and URL) unchanged. A non-positive ttl
+// leaves the current expiry untouched; a nil onlyMeta leaves the current flag
+// untouched. Returns (nil, nil) when the token is unknown, expired or not an
+// admin link.
+func (s *Store) UpdateAdminLink(token string, ttl time.Duration, onlyMeta *bool) (*MailSession, error) {
+	if token == "" {
+		return nil, nil
+	}
+	nowT := time.Now().UTC()
+	if err := s.expireLeases(nowT); err != nil {
+		return nil, err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	var accountID int64
+	var kind, createdAt, lastUsedAt, expS string
+	var om int
+	err = tx.QueryRow(`SELECT account_id, kind, created_at, last_used_at, expires_at, only_meta
+		FROM mail_sessions WHERE token=?`, token).
+		Scan(&accountID, &kind, &createdAt, &lastUsedAt, &expS, &om)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if kind != SessionAdmin {
+		return nil, nil
+	}
+	acc, err := scanAccount(tx.QueryRow(`SELECT `+accountCols+` FROM accounts WHERE id=?`, accountID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if acc.Status != "valid" {
+		return nil, ErrAccountNotValid
+	}
+	if ttl > 0 {
+		expS = nowT.Add(ttl).Format(time.RFC3339)
+		if _, err := tx.Exec(`UPDATE mail_sessions SET expires_at=? WHERE token=?`, expS, token); err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(`UPDATE accounts SET lease_expires_at=? WHERE id=?`, expS, accountID); err != nil {
+			return nil, err
+		}
+	}
+	if onlyMeta != nil {
+		om = 0
+		if *onlyMeta {
+			om = 1
+		}
+		if _, err := tx.Exec(`UPDATE mail_sessions SET only_meta=? WHERE token=?`, om, token); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	acc.InUse = true
+	acc.LeaseExpiresAt = expS
+	return &MailSession{Token: token, AccountID: accountID, CreatedAt: createdAt, LastUsedAt: lastUsedAt,
+		ExpiresAt: expS, Client: "admin", Kind: SessionAdmin, OnlyMeta: om != 0, Account: acc}, nil
+}
+
+// AdminLink is one active access link created from the admin panel. Its token
+// is the capability in the /m/<token> URL.
+type AdminLink struct {
+	Token      string
+	AccountID  int64
+	Email      string
+	CreatedAt  string
+	LastUsedAt string
+	ExpiresAt  string
+	OnlyMeta   bool
+}
+
+// ListAdminLinks returns active admin access links, newest first. Expired
+// links are cleaned up first so they never show up in the admin list.
+func (s *Store) ListAdminLinks() ([]AdminLink, error) {
+	nowT := time.Now().UTC()
+	if err := s.expireLeases(nowT); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(`SELECT ms.token, ms.account_id, a.email, ms.created_at, ms.last_used_at, ms.expires_at, ms.only_meta
+		FROM mail_sessions ms JOIN accounts a ON a.id = ms.account_id
+		WHERE ms.kind=? AND ms.expires_at >= ? AND a.status='valid' AND a.retired=0
+		ORDER BY ms.created_at DESC`, SessionAdmin, nowT.Format(time.RFC3339))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []AdminLink{}
+	for rows.Next() {
+		var l AdminLink
+		var onlyMeta int
+		if err := rows.Scan(&l.Token, &l.AccountID, &l.Email, &l.CreatedAt, &l.LastUsedAt, &l.ExpiresAt, &onlyMeta); err != nil {
+			return nil, err
+		}
+		l.OnlyMeta = onlyMeta != 0
+		out = append(out, l)
+	}
+	return out, rows.Err()
+}
+
+// RevokeAdminLink deletes an active admin access link and unlocks its mailbox.
+// Returns false when the token is unknown, expired or belongs to a public session.
+func (s *Store) RevokeAdminLink(token string) (bool, error) {
+	if token == "" {
+		return false, nil
+	}
+	if err := s.expireLeases(time.Now().UTC()); err != nil {
+		return false, err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	var accountID int64
+	var kind string
+	err = tx.QueryRow(`SELECT account_id, kind FROM mail_sessions WHERE token=?`, token).Scan(&accountID, &kind)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if kind != SessionAdmin {
+		return false, nil
+	}
+	if _, err := tx.Exec(`DELETE FROM mail_sessions WHERE token=?`, token); err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(`UPDATE accounts SET in_use=0, leased_at='', lease_expires_at='' WHERE id=?`, accountID); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // GetMailSession loads a session and its account. The expiry is fixed when the
 // session is created: reads, refreshes or inbox polling never extend it.
 func (s *Store) GetMailSession(token string) (*MailSession, error) {

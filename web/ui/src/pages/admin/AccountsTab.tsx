@@ -1,31 +1,14 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Inbox, Trash2, Copy, Send, RefreshCw, Link2 } from 'lucide-react';
 import { Empty, Modal, ModalClose, useToast } from '../../components/ui';
 import { CopyButton } from '../../components/Code';
 import { api, qs } from '../../lib/api';
-import type { Account } from '../../lib/types';
+import type { AccessLink, Account } from '../../lib/types';
 import { btn, fieldCls, inputCls, tableWrapCls, thCls, tdCls } from '../../lib/ui';
 import { cn, copyText, fmtDate } from '../../lib/utils';
+import { LINK_PRESETS, fmtRemaining, fmtSpan, linkMinutes, splitRemaining, type LinkUnit } from '../../lib/links';
 
 const PER_PAGE = 25;
-
-type LinkUnit = 'min' | 'hour' | 'day';
-
-const UNIT_MINUTES: Record<LinkUnit, number> = { min: 1, hour: 60, day: 1440 };
-
-const LINK_PRESETS: Array<[string, number, LinkUnit]> = [
-  ['10 min', 10, 'min'],
-  ['1 hour', 1, 'hour'],
-  ['1 day', 1, 'day'],
-  ['7 days', 7, 'day'],
-  ['30 days', 30, 'day'],
-];
-
-function fmtSpan(minutes: number): string {
-  if (minutes >= 1440 && minutes % 1440 === 0) return `${minutes / 1440} day${minutes === 1440 ? '' : 's'}`;
-  if (minutes >= 60 && minutes % 60 === 0) return `${minutes / 60} hour${minutes === 60 ? '' : 's'}`;
-  return `${minutes} min`;
-}
 
 export default function AccountsTab({ onOpenInbox }: { onOpenInbox: (email: string, pass: string) => void }) {
   const { toast } = useToast();
@@ -40,6 +23,9 @@ export default function AccountsTab({ onOpenInbox }: { onOpenInbox: (email: stri
   const [linkUnit, setLinkUnit] = useState<LinkUnit>('min');
   const [linkOnlyMeta, setLinkOnlyMeta] = useState(false);
   const [linkBusy, setLinkBusy] = useState(false);
+  const [linkActive, setLinkActive] = useState<AccessLink | null>(null);
+  const [linkChecking, setLinkChecking] = useState(false);
+  const linkReq = useRef(0);
   const [linkOut, setLinkOut] = useState<{ url: string; expires_at: string; expires_in: number; only_meta?: boolean } | null>(null);
 
   const load = useCallback(
@@ -112,27 +98,100 @@ export default function AccountsTab({ onOpenInbox }: { onOpenInbox: (email: stri
   };
 
   const openLinkModal = (a: Account) => {
+    const seq = ++linkReq.current;
     setLinkFor(a);
     setLinkValue('10');
     setLinkUnit('min');
     setLinkOnlyMeta(false);
     setLinkOut(null);
+    setLinkActive(null);
+    setLinkChecking(true);
+    void (async () => {
+      try {
+        const d = await api<{ links: AccessLink[] }>('/admin/links');
+        if (seq !== linkReq.current) return;
+        const existing = (d.links || []).find((l) => l.account_id === a.id) || null;
+        setLinkActive(existing);
+        if (existing) {
+          setLinkOnlyMeta(existing.only_meta);
+          const split = splitRemaining(existing.expires_in / 60);
+          setLinkValue(split.value);
+          setLinkUnit(split.unit);
+        }
+      } catch (err) {
+        if (seq === linkReq.current) {
+          toast(err instanceof Error ? err.message : 'Could not load access links', 'err');
+        }
+      } finally {
+        if (seq === linkReq.current) setLinkChecking(false);
+      }
+    })();
+  };
+
+  const closeLinkModal = () => {
+    linkReq.current++;
+    setLinkFor(null);
   };
 
   const createLink = async () => {
     if (!linkFor) return;
     setLinkBusy(true);
     try {
-      const mins = Math.max(1, Math.min(43200, Math.round((Number(linkValue) || 10) * UNIT_MINUTES[linkUnit])));
       const d = await api<{ url: string; expires_at: string; expires_in: number; only_meta?: boolean }>(
         `/admin/accounts/${linkFor.id}/link`,
-        { method: 'POST', body: { minutes: mins, only_meta: linkOnlyMeta } },
+        { method: 'POST', body: { minutes: linkMinutes(linkValue, linkUnit), only_meta: linkOnlyMeta } },
       );
       setLinkOut(d);
       toast('Access link created', 'ok');
+      const links = await api<{ links: AccessLink[] }>('/admin/links');
+      setLinkActive((links.links || []).find((l) => l.account_id === linkFor.id) || null);
       void load(page, filters);
     } catch (err) {
       toast(err instanceof Error ? err.message : 'Could not create link', 'err');
+    } finally {
+      setLinkBusy(false);
+    }
+  };
+
+  const updateLink = async () => {
+    if (!linkActive) return;
+    setLinkBusy(true);
+    try {
+      const d = await api<{ url: string; expires_at: string; expires_in: number; only_meta?: boolean }>(
+        `/admin/links/${encodeURIComponent(linkActive.token)}`,
+        { method: 'PATCH', body: { minutes: linkMinutes(linkValue, linkUnit), only_meta: linkOnlyMeta } },
+      );
+      setLinkOut(d);
+      setLinkActive((prev) =>
+        prev ? { ...prev, url: d.url, expires_at: d.expires_at, expires_in: d.expires_in, only_meta: !!d.only_meta } : prev,
+      );
+      toast('Access link updated', 'ok');
+      void load(page, filters);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Could not update link', 'err');
+    } finally {
+      setLinkBusy(false);
+    }
+  };
+
+  const regenerateLink = async () => {
+    if (!linkFor || !linkActive) return;
+    if (!window.confirm(`Generate a new link for ${linkFor.email}? The current URL stops working.`)) return;
+    setLinkBusy(true);
+    try {
+      await api(`/admin/links/${encodeURIComponent(linkActive.token)}`, { method: 'DELETE' });
+      setLinkActive(null);
+      const d = await api<{ url: string; expires_at: string; expires_in: number; only_meta?: boolean }>(
+        `/admin/accounts/${linkFor.id}/link`,
+        { method: 'POST', body: { minutes: linkMinutes(linkValue, linkUnit), only_meta: linkOnlyMeta } },
+      );
+      setLinkOut(d);
+      const links = await api<{ links: AccessLink[] }>('/admin/links');
+      setLinkActive((links.links || []).find((l) => l.account_id === linkFor.id) || null);
+      toast('New access link generated', 'ok');
+      void load(page, filters);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Could not generate a new link', 'err');
     } finally {
       setLinkBusy(false);
     }
@@ -400,12 +459,32 @@ export default function AccountsTab({ onOpenInbox }: { onOpenInbox: (email: stri
       </div>
 
       {linkFor && (
-        <Modal onClose={() => setLinkFor(null)}>
+        <Modal onClose={closeLinkModal}>
           <div className="flex items-center justify-between mb-1">
             <h3 className="text-[17px] font-bold">Access link</h3>
-            <ModalClose onClose={() => setLinkFor(null)} />
+            <ModalClose onClose={closeLinkModal} />
           </div>
           <p className="text-xs text-dim mb-3 break-all">{linkFor.email}</p>
+
+          {linkChecking ? (
+            <div className="text-xs text-dim py-3">Checking for an active link...</div>
+          ) : (
+            <>
+          {linkActive && (
+            <div className="mb-3 rounded-lg border border-line bg-[#0b0e14] p-3">
+              <div className="text-[11px] uppercase tracking-wider text-dim font-bold mb-1">Active link</div>
+              <div className="font-mono text-[12px] text-accent2 break-all">
+                {window.location.origin + linkActive.url}
+              </div>
+              <div className="flex items-center justify-between gap-2 mt-2.5">
+                <span className="text-[11.5px] text-dim">
+                  Expires {fmtDate(linkActive.expires_at)} ({fmtRemaining(linkActive.expires_at)})
+                  {linkActive.only_meta ? ' · Meta only' : ''}
+                </span>
+                <CopyButton text={window.location.origin + linkActive.url} />
+              </div>
+            </div>
+          )}
 
           <div className="flex flex-wrap gap-1.5 mb-3">
             {LINK_PRESETS.map(([label, amount, unit]) => (
@@ -455,9 +534,22 @@ export default function AccountsTab({ onOpenInbox }: { onOpenInbox: (email: stri
                 </div>
               </div>
             </label>
-            <button type="button" className={btn('primary')} onClick={createLink} disabled={linkBusy}>
-              {linkBusy ? 'Creating...' : 'Generate link'}
-            </button>
+            <div className="flex items-center gap-1.5">
+              {linkActive ? (
+                <>
+                  <button type="button" className={btn('primary')} onClick={updateLink} disabled={linkBusy}>
+                    {linkBusy ? 'Updating...' : 'Update link'}
+                  </button>
+                  <button type="button" className={btn('default')} onClick={regenerateLink} disabled={linkBusy}>
+                    New link
+                  </button>
+                </>
+              ) : (
+                <button type="button" className={btn('primary')} onClick={createLink} disabled={linkBusy}>
+                  {linkBusy ? 'Creating...' : 'Generate link'}
+                </button>
+              )}
+            </div>
           </div>
 
           <label className="flex items-start gap-2 mt-3 text-[12px] text-muted cursor-pointer select-none">
@@ -488,6 +580,8 @@ export default function AccountsTab({ onOpenInbox }: { onOpenInbox: (email: stri
                 <CopyButton text={window.location.origin + linkOut.url} />
               </div>
             </div>
+          )}
+            </>
           )}
         </Modal>
       )}

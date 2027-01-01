@@ -120,7 +120,8 @@ func New(st *store.Store) *Manager {
 // Start launches a new check job. Any running job is stopped first.
 // saveWithKeyword / saveNoKeyword control which valid results are persisted to
 // the database (and therefore possibly auto-published); unchecked results still
-// appear in the live Valid results table but are not stored.
+// appear in the live Valid results table but are not stored. Empty-inbox
+// results (message_count 0) are never stored or published.
 func (m *Manager) Start(userID int64, combos []Combo, keywords []string, threads int, saveWithKeyword, saveNoKeyword bool) (int64, error) {
 	m.stopAndWait()
 
@@ -208,6 +209,7 @@ func (m *Manager) runOne(ctx context.Context, combo Combo) {
 		if len(m.keywords) > 0 && res.KeywordFound {
 			shouldSave = m.saveWithKeyword
 		}
+		shouldSave = shouldSave && res.MessageCount > 0
 		row := ValidRow{
 			Email: combo.Email, Password: combo.Password, Status: "valid",
 			Server: res.Server, MessageCount: res.MessageCount, KeywordFound: res.KeywordFound,

@@ -6,13 +6,30 @@ import type { CheckerStatus } from '../../lib/types';
 import { btn, cardCls, inputCls, tableWrapCls, thCls, tdCls } from '../../lib/ui';
 import { cn, copyText } from '../../lib/utils';
 
+const SAVE_PREFS_KEY = 'mapriv_checker_save_prefs';
+type SavePrefs = { withKeyword: boolean; noKeyword: boolean };
+
+function loadSavePrefs(): SavePrefs {
+  try {
+    const raw = localStorage.getItem(SAVE_PREFS_KEY);
+    if (raw) {
+      const p = JSON.parse(raw) as Partial<SavePrefs>;
+      return { withKeyword: p.withKeyword === true, noKeyword: p.noKeyword !== false };
+    }
+  } catch {
+    // ignore corrupt storage
+  }
+  return { withKeyword: false, noKeyword: true };
+}
+
 export default function CheckerTab({ onOpenInbox }: { onOpenInbox: (email: string, pass: string) => void }) {
   const { toast } = useToast();
   const [status, setStatus] = useState<CheckerStatus | null>(null);
   const [combo, setCombo] = useState('');
   const [keywords, setKeywords] = useState('');
-  const [saveWithKeyword, setSaveWithKeyword] = useState(true);
-  const [saveNoKeyword, setSaveNoKeyword] = useState(true);
+  const [savePrefs, setSavePrefs] = useState<SavePrefs>(loadSavePrefs);
+  const saveWithKeyword = keywords.trim() ? savePrefs.withKeyword : false;
+  const saveNoKeyword = savePrefs.noKeyword;
   const [msg, setMsg] = useState('');
   const [busy, setBusy] = useState(false);
   const polling = useRef(false);
@@ -61,6 +78,16 @@ export default function CheckerTab({ onOpenInbox }: { onOpenInbox: (email: strin
       toast(m, 'err');
     } finally {
       setBusy(false);
+    }
+  };
+
+  const updateSavePrefs = (patch: Partial<SavePrefs>) => {
+    const next = { ...savePrefs, ...patch };
+    setSavePrefs(next);
+    try {
+      localStorage.setItem(SAVE_PREFS_KEY, JSON.stringify(next));
+    } catch {
+      // ignore storage errors
     }
   };
 
@@ -146,7 +173,7 @@ export default function CheckerTab({ onOpenInbox }: { onOpenInbox: (email: strin
               type="checkbox"
               checked={saveWithKeyword}
               disabled={!keywords.trim()}
-              onChange={(e) => setSaveWithKeyword(e.target.checked)}
+              onChange={(e) => updateSavePrefs({ withKeyword: e.target.checked })}
             />
             With keyword
           </label>
@@ -154,12 +181,12 @@ export default function CheckerTab({ onOpenInbox }: { onOpenInbox: (email: strin
             <input
               type="checkbox"
               checked={saveNoKeyword}
-              onChange={(e) => setSaveNoKeyword(e.target.checked)}
+              onChange={(e) => updateSavePrefs({ noKeyword: e.target.checked })}
             />
             Without keyword
           </label>
           <span className="text-[11.5px] text-dim">
-            Unchecked types still appear in Valid results but are not saved or published.
+            Unchecked types and inbox 0 results still appear in Valid results but are not saved or published.
           </span>
         </div>
         <div className="h-1.5 rounded-full bg-panel2 overflow-hidden">

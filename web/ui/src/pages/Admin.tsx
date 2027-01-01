@@ -7,17 +7,19 @@ import { btn, cardCls, inputCls } from '../lib/ui';
 import { cn } from '../lib/utils';
 import CheckerTab from './admin/CheckerTab';
 import AccountsTab from './admin/AccountsTab';
+import LinksTab from './admin/LinksTab';
 import MailboxTab from './admin/MailboxTab';
 import UsersTab from './admin/UsersTab';
 import SettingsTab from './admin/SettingsTab';
 import JobsTab from './admin/JobsTab';
 import FilterTab from './admin/FilterTab';
 
-type Tab = 'checker' | 'accounts' | 'mailbox' | 'filter' | 'users' | 'settings' | 'jobs';
+type Tab = 'checker' | 'accounts' | 'links' | 'mailbox' | 'filter' | 'users' | 'settings' | 'jobs';
 
 const TABS: Array<[Tab, string]> = [
   ['checker', 'Checker'],
   ['accounts', 'Accounts'],
+  ['links', 'Links'],
   ['mailbox', 'Mailbox'],
   ['filter', 'Filter'],
   ['users', 'Users'],
@@ -176,6 +178,7 @@ export default function Admin() {
           <main className="max-w-[1200px] mx-auto px-3.5 sm:px-5 pt-2 pb-16">
             {tab === 'checker' && <CheckerTab onOpenInbox={openInbox} />}
             {tab === 'accounts' && <AccountsTab onOpenInbox={openInbox} />}
+            {tab === 'links' && <LinksTab />}
             {tab === 'mailbox' && <MailboxTab loginRequest={loginReq} />}
             {tab === 'filter' && <FilterTab />}
             {tab === 'users' && <UsersTab />}

@@ -490,6 +490,45 @@ func (s *Server) handleBulkPatchAccounts(w http.ResponseWriter, r *http.Request)
 	})
 }
 
+func normalizeLinkMinutes(mins int) int {
+	if mins <= 0 {
+		return 10
+	}
+	if mins > 43200 {
+		return 43200
+	}
+	return mins
+}
+
+func (s *Server) createAdminLink(accountID int64, mins int, onlyMeta bool) (*store.MailSession, int, string) {
+	sess, err := s.st.CreateAdminLink(accountID, time.Duration(mins)*time.Minute, onlyMeta)
+	switch {
+	case errors.Is(err, store.ErrAccountInUse):
+		return nil, 409, "Account is currently in use"
+	case errors.Is(err, store.ErrAccountNotValid):
+		return nil, 400, "Only valid accounts can be shared"
+	case err != nil:
+		return nil, 500, err.Error()
+	case sess == nil:
+		return nil, 404, "Account not found"
+	}
+	return sess, 200, ""
+}
+
+func linkResponse(sess *store.MailSession, mins int) map[string]any {
+	expiresIn := 0
+	if t, err := time.Parse(time.RFC3339, sess.ExpiresAt); err == nil {
+		if d := time.Until(t); d > 0 {
+			expiresIn = int(d.Seconds())
+		}
+	}
+	return map[string]any{
+		"url": "/m/" + sess.Token, "token": sess.Token, "email": sess.Account.Email,
+		"created_at": sess.CreatedAt, "expires_at": sess.ExpiresAt, "expires_in": expiresIn,
+		"minutes": mins, "only_meta": sess.OnlyMeta,
+	}
+}
+
 // POST /admin/accounts/{id}/link — create a shareable access link (custom TTL).
 func (s *Server) handleCreateAccountLink(w http.ResponseWriter, r *http.Request) {
 	id, okID := pathInt(r, "id")
@@ -502,41 +541,130 @@ func (s *Server) handleCreateAccountLink(w http.ResponseWriter, r *http.Request)
 		OnlyMeta bool `json:"only_meta"`
 	}
 	_ = readJSON(r, &req)
-	mins := req.Minutes
-	if mins <= 0 {
-		mins = 10
-	}
-	if mins > 43200 {
-		mins = 43200
-	}
-	sess, err := s.st.CreateAdminLink(int64(id), time.Duration(mins)*time.Minute, req.OnlyMeta)
-	if errors.Is(err, store.ErrAccountInUse) {
-		fail(w, 409, "Account is currently in use")
+	mins := normalizeLinkMinutes(req.Minutes)
+	sess, status, msg := s.createAdminLink(int64(id), mins, req.OnlyMeta)
+	if sess == nil {
+		fail(w, status, msg)
 		return
 	}
-	if errors.Is(err, store.ErrAccountNotValid) {
-		fail(w, 400, "Only valid accounts can be shared")
-		return
-	}
+	ok(w, linkResponse(sess, mins))
+}
+
+// GET /admin/links — active admin access links (URL, email, expiry, last use).
+func (s *Server) handleListLinks(w http.ResponseWriter, r *http.Request) {
+	links, err := s.st.ListAdminLinks()
 	if err != nil {
 		fail(w, 500, err.Error())
 		return
 	}
-	if sess == nil {
-		fail(w, 404, "Account not found")
+	nowT := time.Now()
+	out := make([]map[string]any, 0, len(links))
+	for _, l := range links {
+		expiresIn := 0
+		if t, perr := time.Parse(time.RFC3339, l.ExpiresAt); perr == nil {
+			if d := t.Sub(nowT); d > 0 {
+				expiresIn = int(d.Seconds())
+			}
+		}
+		out = append(out, map[string]any{
+			"url": "/m/" + l.Token, "token": l.Token, "account_id": l.AccountID, "email": l.Email,
+			"created_at": l.CreatedAt, "last_used_at": l.LastUsedAt, "expires_at": l.ExpiresAt,
+			"expires_in": expiresIn, "only_meta": l.OnlyMeta,
+		})
+	}
+	ok(w, map[string]any{"links": out, "total": len(out)})
+}
+
+// POST /admin/links — generate an access link by account id.
+func (s *Server) handleCreateLink(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		AccountID int64 `json:"account_id"`
+		Minutes   int   `json:"minutes"`
+		OnlyMeta  bool  `json:"only_meta"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		fail(w, 400, "Invalid request body")
 		return
 	}
-	expiresIn := 0
-	if t, perr := time.Parse(time.RFC3339, sess.ExpiresAt); perr == nil {
-		if d := time.Until(t); d > 0 {
-			expiresIn = int(d.Seconds())
+	if req.AccountID <= 0 {
+		fail(w, 400, "account_id is required")
+		return
+	}
+	mins := normalizeLinkMinutes(req.Minutes)
+	sess, status, msg := s.createAdminLink(req.AccountID, mins, req.OnlyMeta)
+	if sess == nil {
+		fail(w, status, msg)
+		return
+	}
+	ok(w, linkResponse(sess, mins))
+}
+
+// PATCH /admin/links/{token} — update an active admin link's expiry and/or
+// Only Meta flag; the token and URL stay the same.
+func (s *Server) handleUpdateLink(w http.ResponseWriter, r *http.Request) {
+	token := strings.TrimSpace(r.PathValue("token"))
+	if token == "" {
+		fail(w, 400, "Invalid link token")
+		return
+	}
+	var req struct {
+		Minutes  *int  `json:"minutes"`
+		OnlyMeta *bool `json:"only_meta"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		fail(w, 400, "Invalid request body")
+		return
+	}
+	if req.Minutes == nil && req.OnlyMeta == nil {
+		fail(w, 400, "minutes or only_meta is required")
+		return
+	}
+	mins := 0
+	var ttl time.Duration
+	if req.Minutes != nil {
+		mins = normalizeLinkMinutes(*req.Minutes)
+		ttl = time.Duration(mins) * time.Minute
+	}
+	sess, err := s.st.UpdateAdminLink(token, ttl, req.OnlyMeta)
+	switch {
+	case errors.Is(err, store.ErrAccountNotValid):
+		fail(w, 400, "Only valid accounts can be shared")
+		return
+	case err != nil:
+		fail(w, 500, err.Error())
+		return
+	case sess == nil:
+		fail(w, 404, "Access link not found or already expired")
+		return
+	}
+	if mins == 0 {
+		if t, perr := time.Parse(time.RFC3339, sess.ExpiresAt); perr == nil {
+			mins = int(time.Until(t).Minutes())
+			if mins < 0 {
+				mins = 0
+			}
 		}
 	}
-	ok(w, map[string]any{
-		"url": "/m/" + sess.Token, "token": sess.Token, "email": sess.Account.Email,
-		"expires_at": sess.ExpiresAt, "expires_in": expiresIn, "minutes": mins,
-		"only_meta": sess.OnlyMeta,
-	})
+	ok(w, linkResponse(sess, mins))
+}
+
+// DELETE /admin/links/{token} — revoke an access link and unlock its mailbox.
+func (s *Server) handleRevokeLink(w http.ResponseWriter, r *http.Request) {
+	token := strings.TrimSpace(r.PathValue("token"))
+	if token == "" {
+		fail(w, 400, "Invalid link token")
+		return
+	}
+	revoked, err := s.st.RevokeAdminLink(token)
+	if err != nil {
+		fail(w, 500, err.Error())
+		return
+	}
+	if !revoked {
+		fail(w, 404, "Access link not found or already expired")
+		return
+	}
+	ok(w, map[string]any{"revoked": true, "token": token})
 }
 
 // POST /admin/accounts/dedupe — remove duplicate account rows (same email

@@ -25,6 +25,9 @@ const HARDCODED_DELETE_DOMAINS = [
   'gotoc.cc',
   'centurylink.net',
   'windstream.net',
+  'floppymail.com',
+  'buzzlemail.com',
+  '6ip.us',
 ];
 
 const HARDCODED_DELETE_LABEL = HARDCODED_DELETE_DOMAINS.map((d) => '@' + d).join(', ');

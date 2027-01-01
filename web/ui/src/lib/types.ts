@@ -70,6 +70,18 @@ export interface Account {
   last_checked_at: string;
 }
 
+export interface AccessLink {
+  token: string;
+  url: string;
+  account_id: number;
+  email: string;
+  created_at: string;
+  last_used_at: string;
+  expires_at: string;
+  expires_in: number;
+  only_meta: boolean;
+}
+
 export interface Job {
   id: number;
   status: string;

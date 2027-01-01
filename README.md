@@ -55,9 +55,10 @@ It checks IMAP `email:password` combos, stores the valid mailboxes in SQLite, pu
 - `auto_publish`: valid accounts go straight into the public pool (can be turned off).
 
 **Admin panel**
-- Accounts: filter/search, pagination, publish toggle per row, **Publish all**, **Remove duplicates**, **Copy all** (`email|password|host:port`), **Delete all**, export, single delete. Per row, **Link** generates a shareable access URL (`/m/<token>`) with a custom expiry in minutes/hours/days (up to 30 days); the link locks the mailbox while active and simply expires (the mailbox is kept) when it runs out. Publishing (`Publish all`) also removes duplicates first; the background ticker dedupes every 5 minutes.
+- Accounts: filter/search, pagination, publish toggle per row, **Publish all**, **Remove duplicates**, **Copy all** (`email|password|host:port`), **Delete all**, export, single delete. Per row, **Link** generates a shareable access URL (`/m/<token>`) with a custom expiry in minutes/hours/days (up to 30 days); the link locks the mailbox while active and simply expires (the mailbox is kept) when it runs out. When the account already has an active link the modal shows it and lets you **Update link** (new expiry and/or Only Meta, same URL) or **New link** (revoke and generate a fresh URL). Publishing (`Publish all`) also removes duplicates first; the background ticker dedupes every 5 minutes.
+- **Links** tab: lists every active admin access link with its shareable URL (`/m/<token>`), mailbox email, expiry time remaining, Only Meta flag and last used time, so links stay viewable after creation. **Generate link** picks a valid idle account (searchable), a TTL preset or custom value and the Only Meta option. **Update** changes an active link's expiry and/or Only Meta flag while keeping the token and URL; **Revoke** removes the link and unlocks the mailbox without deleting it; links also disappear from the list automatically when their TTL runs out.
 - **Publish all** safety: only valid, never-used, idle accounts are published. Used accounts (`use_count > 0`), accounts currently leased/in use (including active admin access links), retired accounts and non-valid rows are skipped and reported as `skipped`, so a deliberately unpublished/used mailbox can never leak into the free mail pool. Creating an admin access link marks that mailbox as used.
-- Filter: paste a combo list, auto-delete combos by mail domain (comma-separated extra domains; hardcoded defaults: `@libero.it`, `@live.com`, `@virgilio.it`, `@telefonica.net`, `@freenet.de`, `@t-online.de`, `@tiscali.it`, `@outlook.com`, `@msn.com`, `@hotmail.com`, `@suddenlink.net`, `@aliyun.com`, `@gotoc.cc`, `@centurylink.net`, `@windstream.net`), remove duplicates (by email / email+password / exact line), drop invalid lines, strip extra tokens (captcha, tags, spaces), then **Copy all** as clean `email:password`. Runs entirely in the browser, nothing is stored.
+- Filter: paste a combo list, auto-delete combos by mail domain (comma-separated extra domains; hardcoded defaults: `@libero.it`, `@live.com`, `@virgilio.it`, `@telefonica.net`, `@freenet.de`, `@t-online.de`, `@tiscali.it`, `@outlook.com`, `@msn.com`, `@hotmail.com`, `@suddenlink.net`, `@aliyun.com`, `@gotoc.cc`, `@centurylink.net`, `@windstream.net`, `@floppymail.com`, `@buzzlemail.com`, `@6ip.us`), remove duplicates (by email / email+password / exact line), drop invalid lines, strip extra tokens (captcha, tags, spaces), then **Copy all** as clean `email:password`. Runs entirely in the browser, nothing is stored.
 - Mailbox viewer: login over IMAP, folders, search, read message, move to Trash / delete.
 - Users: create/edit/delete, role, quota, suspend, unlimited, quota reset.
 - Settings: runtime registry (see [Runtime settings](#runtime-settings)).
@@ -248,7 +249,7 @@ Behavior:
 
 - IMAP server detection runs per domain: provider map, autoconfig/ISPDB, DNS SRV, MX, then host pattern probing. Results are cached in `imap_cache`.
 - Valid mailboxes are stored once: email addresses are trimmed and lowercased, so re-checking an existing mailbox updates its single row instead of inserting a duplicate. The database also enforces case/whitespace-insensitive uniqueness.
-- Save options: when keywords are supplied, **Save valid results** lets you choose **With keyword** and/or **Without keyword** (both on by default). Unchecked categories still appear in the live Valid results table with a `not saved` marker, but are not written to the database or auto-published.
+- Save options: when keywords are supplied, **Save valid results** lets you choose **With keyword** and/or **Without keyword**. **Without keyword** is on by default; **With keyword** is off by default, is disabled when no keywords are entered, and only saves once you tick it. The browser remembers both choices. Unchecked categories still appear in the live Valid results table with a `not saved` marker, but are not written to the database or auto-published. Valid accounts whose INBOX is empty (`0` messages) are never saved or auto-published either; they stay in the live Valid results table marked `not saved`.
 - With `auto_publish` enabled (default), saved valid accounts enter the public pool immediately.
 - Jobs and results are persisted in SQLite. After a restart the last job is restored and anything that was still running is marked `interrupted`.
 - The daily quota applies to non-admin users (`DEFAULT_DAILY_QUOTA`, overridable per user).
@@ -292,7 +293,7 @@ src/
   lib/       api.ts (fetch wrapper), types.ts, utils.ts, ui.ts (class helpers)
   components/ ui.tsx (Toast, Modal, Topbar, Stat), Code.tsx, TryIt.tsx, EmailReader.tsx
   pages/     FreeMail.tsx, Admin.tsx, DocsPage.tsx, StatusPage.tsx
-  pages/admin/ CheckerTab, AccountsTab, MailboxTab, FilterTab, UsersTab, SettingsTab, JobsTab
+  pages/admin/ CheckerTab, AccountsTab, LinksTab, MailboxTab, FilterTab, UsersTab, SettingsTab, JobsTab
 ```
 
 Testing:

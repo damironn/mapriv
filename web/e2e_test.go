@@ -42,6 +42,8 @@ const (
 	testPass   = "password"
 	testEmail2 = "user2@test.local"
 	testPass2  = "password2"
+	testEmail3 = "empty@test.local"
+	testPass3  = "emptypass"
 	adminUser  = "admin"
 	adminPass  = "secret123"
 )
@@ -52,10 +54,14 @@ const (
 type aliasBackend struct {
 	be       *memory.Backend
 	accounts map[string]string
+	extra    map[string]*memory.Backend // email -> own backend
 }
 
 func (b *aliasBackend) Login(_ *imap.ConnInfo, username, password string) (backend.User, error) {
 	if pw, ok := b.accounts[username]; ok && pw == password {
+		if be, ok := b.extra[username]; ok {
+			return be.Login(nil, "username", "password")
+		}
 		return b.be.Login(nil, "username", "password")
 	}
 	return b.be.Login(nil, username, password)
@@ -148,9 +154,13 @@ func startFakeIMAP(t *testing.T) (string, int) {
 		t.Fatalf("listen: %v", err)
 	}
 	be := memory.New()
-	srv := server.New(&aliasBackend{be: be, accounts: map[string]string{
-		testEmail: testPass, testEmail2: testPass2,
-	}})
+	srv := server.New(&aliasBackend{
+		be: be,
+		accounts: map[string]string{
+			testEmail: testPass, testEmail2: testPass2, testEmail3: testPass3,
+		},
+		extra: map[string]*memory.Backend{testEmail3: memory.New()},
+	})
 	srv.TLSConfig = &tls.Config{Certificates: []tls.Certificate{cert}}
 	go func() { _ = srv.Serve(ln) }()
 	t.Cleanup(func() {
@@ -172,6 +182,28 @@ func startFakeIMAP(t *testing.T) (string, int) {
 	}
 	if err := cl.Append("INBOX", nil, time.Now(), litBytes([]byte(invoiceMsg))); err != nil {
 		t.Fatalf("append: %v", err)
+	}
+	// The empty@test.local backend starts with the memory backend's default
+	// message; expunge it so the account really has inbox 0.
+	ce, err := client.DialWithDialerTLS(&net.Dialer{Timeout: 5 * time.Second}, ln.Addr().String(),
+		&tls.Config{InsecureSkipVerify: true})
+	if err != nil {
+		t.Fatalf("dial fake imap (empty): %v", err)
+	}
+	defer ce.Logout()
+	if err := ce.Login(testEmail3, testPass3); err != nil {
+		t.Fatalf("fake login (empty): %v", err)
+	}
+	if _, err := ce.Select("INBOX", false); err != nil {
+		t.Fatalf("select empty inbox: %v", err)
+	}
+	all := new(imap.SeqSet)
+	all.AddRange(1, 0) // 1:*
+	if err := ce.UidStore(all, imap.AddFlags, []interface{}{imap.DeletedFlag}, nil); err != nil {
+		t.Fatalf("mark empty inbox deleted: %v", err)
+	}
+	if err := ce.Expunge(nil); err != nil {
+		t.Fatalf("expunge empty inbox: %v", err)
 	}
 	addr := ln.Addr().(*net.TCPAddr)
 	return addr.IP.String(), addr.Port
@@ -1380,6 +1412,29 @@ func TestCheckerSaveOptions(t *testing.T) {
 		t.Fatalf("omitted save flags should still store valid accounts, got %v", accs)
 	}
 	_ = st
+
+	// Empty inbox (0 messages) is never saved, even with every save option on.
+	a.mustOK("DELETE", "/admin/accounts?confirm=DELETE", nil, "")
+	a.mustOK("POST", "/start_check", map[string]any{
+		"combo":             testEmail3 + ":" + testPass3,
+		"save_with_keyword": true,
+		"save_no_keyword":   true,
+	}, "")
+	st = a.waitIdle(20 * time.Second)
+	if st["valid_count"].(float64) != 1 {
+		t.Fatalf("expected 1 valid empty-inbox result, got %v", st)
+	}
+	for _, r := range rows(st) {
+		if r["message_count"].(float64) != 0 {
+			t.Fatalf("expected empty inbox, got %v", r)
+		}
+		if r["saved"] != false || r["id"].(float64) != 0 {
+			t.Fatalf("empty-inbox result must not be saved: %v", r)
+		}
+	}
+	if accs := a.mustOK("GET", "/admin/accounts", nil, ""); accs["total"].(float64) != 0 {
+		t.Fatalf("expected 0 stored accounts for empty inbox, got %v", accs)
+	}
 }
 
 func TestFreeMailAccessKeyGate(t *testing.T) {
@@ -2121,6 +2176,132 @@ func TestAdminAccessLinkAndSingleUsePool(t *testing.T) {
 	}
 	if kept, err := a.store.GetAccountByEmail("expire-admin@test.local"); err != nil || kept == nil || kept.InUse {
 		t.Fatalf("expired admin link must keep + unlock the mailbox, got %v (%v)", kept, err)
+	}
+}
+
+func TestAdminAccessLinksListAndRevoke(t *testing.T) {
+	a, host, port := newApp(t)
+	seed := func(email string) *store.Account {
+		acc := &store.Account{
+			Email: email, Password: testPass, Server: net.JoinHostPort(host, strconv.Itoa(port)),
+			Host: host, Port: port, Status: "valid",
+		}
+		if _, err := a.store.UpsertAccount(acc); err != nil {
+			t.Fatalf("seed %q: %v", email, err)
+		}
+		got, err := a.store.GetAccountByEmail(email)
+		if err != nil || got == nil {
+			t.Fatalf("load seeded %q: %v", email, err)
+		}
+		return got
+	}
+	first := seed("links-one@test.local")
+	second := seed("links-two@test.local")
+
+	anonJar, _ := cookiejar.New(nil)
+	anon := &app{t: t, srv: a.srv, store: a.store, mgr: a.mgr, client: &http.Client{Jar: anonJar, Timeout: 30 * time.Second}}
+	if code, _ := anon.do("GET", "/admin/links", nil, ""); code != 401 {
+		t.Fatalf("expected 401 for anonymous /admin/links, got %d", code)
+	}
+
+	a.mustOK("POST", "/auth/login", map[string]string{"username": adminUser, "password": adminPass}, "")
+
+	// Links created through the account row endpoint are listed in the admin dashboard.
+	legacy := a.mustOK("POST", fmt.Sprintf("/admin/accounts/%d/link", first.ID), map[string]any{
+		"minutes": 30, "only_meta": true,
+	}, "")
+	tok1, _ := legacy["token"].(string)
+	list := a.mustOK("GET", "/admin/links", nil, "")
+	if list["total"].(float64) != 1 {
+		t.Fatalf("expected 1 active link, got %v", list)
+	}
+	only := list["links"].([]any)[0].(map[string]any)
+	if only["token"] != tok1 || only["url"] != "/m/"+tok1 || only["email"] != "links-one@test.local" || only["only_meta"] != true {
+		t.Fatalf("unexpected listed link: %v", only)
+	}
+	if exp := only["expires_in"].(float64); exp <= 0 {
+		t.Fatalf("expected positive expires_in, got %v", only)
+	}
+
+	// The Links tab generates a new link from an account id.
+	if code, _ := a.do("POST", "/admin/links", map[string]any{}, ""); code != 400 {
+		t.Fatalf("expected 400 without account_id, got %d", code)
+	}
+	created := a.mustOK("POST", "/admin/links", map[string]any{"account_id": second.ID, "minutes": 60}, "")
+	tok2, _ := created["token"].(string)
+	if tok2 == "" || created["url"] != "/m/"+tok2 || created["email"] != "links-two@test.local" || created["only_meta"] != false {
+		t.Fatalf("unexpected created link: %v", created)
+	}
+	if list = a.mustOK("GET", "/admin/links", nil, ""); list["total"].(float64) != 2 {
+		t.Fatalf("expected 2 active links, got %v", list)
+	}
+	if code, _ := a.do("POST", "/admin/links", map[string]any{"account_id": first.ID}, ""); code != 409 {
+		t.Fatalf("expected 409 for linked in-use account, got %d", code)
+	}
+
+	// Updating keeps the token and URL, changes expiry and Only Meta.
+	updated := a.mustOK("PATCH", "/admin/links/"+tok2, map[string]any{
+		"minutes": 120, "only_meta": true,
+	}, "")
+	if updated["token"] != tok2 || updated["url"] != "/m/"+tok2 || updated["email"] != "links-two@test.local" || updated["only_meta"] != true {
+		t.Fatalf("unexpected updated link: %v", updated)
+	}
+	if exp := updated["expires_in"].(float64); exp < 120*60-10 || exp > 120*60 {
+		t.Fatalf("expected ~7200s expiry after update, got %v", exp)
+	}
+	updatedAcc, err := a.store.GetAccountByEmail("links-two@test.local")
+	if err != nil || updatedAcc == nil || !updatedAcc.InUse || updatedAcc.LeaseExpiresAt != updated["expires_at"] {
+		t.Fatalf("updated link must keep mailbox leased with synced expiry, got %v (%v)", updatedAcc, err)
+	}
+	if info := anon.mustOK("GET", "/api/public/session/"+tok2, nil, ""); info["only_meta"] != true {
+		t.Fatalf("updated link should expose only_meta=true, got %v", info)
+	}
+	// Partial update: only_meta alone must not move the expiry.
+	partial := a.mustOK("PATCH", "/admin/links/"+tok2, map[string]any{"only_meta": false}, "")
+	if partial["expires_at"] != updated["expires_at"] || partial["only_meta"] != false {
+		t.Fatalf("partial update changed expiry or ignored only_meta: before=%v after=%v", updated, partial)
+	}
+	if list = a.mustOK("GET", "/admin/links", nil, ""); len(list["links"].([]any)) != 2 {
+		t.Fatalf("expected 2 active links after update, got %v", list)
+	}
+	found := false
+	for _, raw := range list["links"].([]any) {
+		l := raw.(map[string]any)
+		if l["token"] == tok2 {
+			found = true
+			if l["only_meta"] != false || l["expires_at"] != updated["expires_at"] {
+				t.Fatalf("list not refreshed after update: %v", l)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("updated link missing from /admin/links")
+	}
+	// Unknown tokens and empty updates fail without touching anything.
+	if code, _ := a.do("PATCH", "/admin/links/does-not-exist", map[string]any{"minutes": 30}, ""); code != 404 {
+		t.Fatalf("expected 404 updating unknown link, got %d", code)
+	}
+	if code, _ := a.do("PATCH", "/admin/links/"+tok2, map[string]any{}, ""); code != 400 {
+		t.Fatalf("expected 400 updating without fields, got %d", code)
+	}
+
+	// Revoking kills the URL and unlocks the mailbox without deleting it.
+	revoked := a.mustOK("DELETE", "/admin/links/"+tok1, nil, "")
+	if revoked["revoked"] != true {
+		t.Fatalf("unexpected revoke payload: %v", revoked)
+	}
+	if code, _ := anon.do("GET", "/api/public/session/"+tok1, nil, ""); code != 404 {
+		t.Fatalf("revoked link must not resolve, got %d", code)
+	}
+	unlocked, err := a.store.GetAccountByEmail("links-one@test.local")
+	if err != nil || unlocked == nil || unlocked.InUse {
+		t.Fatalf("revoked link must keep and unlock its mailbox, got %v (%v)", unlocked, err)
+	}
+	if list = a.mustOK("GET", "/admin/links", nil, ""); list["total"].(float64) != 1 {
+		t.Fatalf("expected 1 active link after revoke, got %v", list)
+	}
+	if code, _ := a.do("DELETE", "/admin/links/"+tok1, nil, ""); code != 404 {
+		t.Fatalf("expected 404 revoking an already revoked link, got %d", code)
 	}
 }
 
