@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"net"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -21,16 +23,67 @@ type Creds struct {
 	Password string
 	Host     string
 	Port     int
+	// Deadline caps the whole operation across every IMAP command. Zero uses
+	// RequestBudget from the moment the operation starts.
+	Deadline time.Time
 }
 
-func (c Creds) Server() string { return fmt.Sprintf("%s:%d", c.Host, c.Port) }
+func (c Creds) Server() string { return net.JoinHostPort(c.Host, strconv.Itoa(c.Port)) }
 
-// MailboxError carries user-facing IMAP errors (maps to HTTP 502/401).
-type MailboxError struct{ Msg string }
+// MailboxError carries user-facing IMAP errors. Status is an optional HTTP
+// status hint for handlers; zero defaults to 503 (upstream mailbox failed).
+// 502 is never used: Cloudflare replaces origin 502 pages with its own error.
+type MailboxError struct {
+	Msg    string
+	Status int
+}
 
 func (e *MailboxError) Error() string { return e.Msg }
 
 func werr(format string, a ...any) error { return &MailboxError{Msg: fmt.Sprintf(format, a...)} }
+
+func notFound(format string, a ...any) error {
+	return &MailboxError{Msg: fmt.Sprintf(format, a...), Status: 404}
+}
+
+func (c Creds) deadline() time.Time {
+	if !c.Deadline.IsZero() {
+		return c.Deadline
+	}
+	return time.Now().Add(RequestBudget)
+}
+
+// arm clamps cl's per-command timeout to the remaining request budget so a
+// slow mailbox server cannot push an HTTP handler past the tunnel timeout.
+func arm(cl *client.Client, deadline time.Time) error {
+	rem := time.Until(deadline)
+	if rem <= 0 {
+		return werr("Mailbox server timed out, try again")
+	}
+	if rem < CmdTimeout {
+		cl.Timeout = rem
+	} else {
+		cl.Timeout = CmdTimeout
+	}
+	return nil
+}
+
+// finish ends an IMAP session: polite LOGOUT while budget remains, followed by
+// Terminate so the TCP connection and its reader goroutine are always released.
+func finish(cl *client.Client, deadline time.Time) {
+	if cl == nil {
+		return
+	}
+	if rem := time.Until(deadline); rem > 2*time.Second {
+		if rem < CmdTimeout {
+			cl.Timeout = rem
+		}
+		if cl.State() != imap.LogoutState {
+			_ = cl.Logout()
+		}
+	}
+	_ = cl.Terminate()
+}
 
 // CredsFor resolves the IMAP server for an email address.
 func CredsFor(st *store.Store, email, password string) (Creds, error) {
@@ -50,8 +103,12 @@ func connect(c Creds) (*client.Client, error) {
 	if err != nil {
 		return nil, werr("Connection error: %v", err)
 	}
+	if err := arm(cl, c.deadline()); err != nil {
+		_ = cl.Terminate()
+		return nil, err
+	}
 	if err := cl.Login(c.Email, c.Password); err != nil {
-		cl.Close()
+		_ = cl.Terminate()
 		return nil, werr("Login failed: %v", err)
 	}
 	return cl, nil
@@ -67,7 +124,7 @@ func Authenticate(st *store.Store, email, password string) (Creds, error) {
 	if err != nil {
 		return c, err
 	}
-	_ = cl.Logout()
+	finish(cl, c.deadline())
 	return c, nil
 }
 
@@ -128,12 +185,16 @@ func drainMessages(do func(ch chan *imap.Message) error) ([]*imap.Message, error
 
 // ListFolders lists mailboxes with message counts.
 func ListFolders(c Creds) ([]Folder, error) {
+	deadline := c.deadline()
 	cl, err := connect(c)
 	if err != nil {
 		return nil, err
 	}
-	defer closeClient(cl, true)
+	defer finish(cl, deadline)
 
+	if err := arm(cl, deadline); err != nil {
+		return nil, err
+	}
 	infos, err := drainMailboxes(func(ch chan *imap.MailboxInfo) error { return cl.List("", "*", ch) })
 	if err != nil || len(infos) == 0 {
 		return []Folder{{Name: "INBOX", Slug: "inbox", Label: "Inbox"}}, nil
@@ -147,8 +208,10 @@ func ListFolders(c Creds) ([]Folder, error) {
 		}
 		seen[slug] = true
 		count := 0
-		if mbox, err := cl.Select(info.Name, true); err == nil && mbox != nil {
-			count = int(mbox.Messages)
+		if arm(cl, deadline) == nil {
+			if mbox, err := cl.Select(info.Name, true); err == nil && mbox != nil {
+				count = int(mbox.Messages)
+			}
 		}
 		folders = append(folders, Folder{Name: info.Name, Slug: slug, Label: label, Count: count})
 	}
@@ -218,17 +281,19 @@ func addrListJSON(list []*imap.Address) []map[string]string {
 
 // ListMessages returns newest-first envelopes, paged with offset from the newest.
 func ListMessages(c Creds, folder string, limit, offset int, query string) (map[string]any, error) {
-	return listMessages(c, folder, limit, offset, query, nil)
+	return listMessages(c, folder, limit, offset, query, nil, nil)
 }
 
-// ListMessagesFiltered behaves like ListMessages but only includes envelopes
-// whose sender address passes keep. totals and paging are computed over the
-// filtered result.
-func ListMessagesFiltered(c Creds, folder string, limit, offset int, query string, keep func(fromAddr string) bool) (map[string]any, error) {
+// ListMessagesFromDomains behaves like ListMessages but only includes envelopes
+// whose sender address passes keep. Candidates are narrowed with a server-side
+// FROM search over domains instead of fetching every envelope in a large
+// mailbox; keep() then verifies each candidate exactly. totals and paging are
+// computed over the filtered result.
+func ListMessagesFromDomains(c Creds, folder string, limit, offset int, query string, domains []string, keep func(fromAddr string) bool) (map[string]any, error) {
 	if keep == nil {
 		return ListMessages(c, folder, limit, offset, query)
 	}
-	return listMessages(c, folder, limit, offset, query, keep)
+	return listMessages(c, folder, limit, offset, query, keep, domains)
 }
 
 func envelopeJSON(m *imap.Message) map[string]any {
@@ -296,23 +361,46 @@ func fetchEnvelopes(cl *client.Client, uids []uint32) ([]map[string]any, error) 
 	return out, nil
 }
 
-func listMessages(c Creds, folder string, limit, offset int, query string, keep func(fromAddr string) bool) (map[string]any, error) {
+func listMessages(c Creds, folder string, limit, offset int, query string, keep func(fromAddr string) bool, domains []string) (map[string]any, error) {
 	if folder == "" {
 		folder = "INBOX"
 	}
+	deadline := c.deadline()
 	cl, err := connect(c)
 	if err != nil {
 		return nil, err
 	}
-	defer closeClient(cl, true)
+	defer finish(cl, deadline)
 
+	if err := arm(cl, deadline); err != nil {
+		return nil, err
+	}
 	if _, err := cl.Select(folder, true); err != nil {
 		return nil, werr("Cannot open folder: %s", folder)
 	}
 	var uids []uint32
-	if strings.TrimSpace(query) != "" {
-		uids = searchQuery(cl, query)
+	trimmedQuery := strings.TrimSpace(query)
+	if keep != nil && len(domains) > 0 {
+		uids, err = searchFromDomains(cl, domains, deadline)
+		if err != nil {
+			return nil, err
+		}
+		if trimmedQuery != "" {
+			qu, qerr := searchQuery(cl, trimmedQuery, deadline)
+			if qerr != nil {
+				return nil, qerr
+			}
+			uids = intersectUIDs(uids, qu)
+		}
+	} else if trimmedQuery != "" {
+		uids, err = searchQuery(cl, trimmedQuery, deadline)
+		if err != nil {
+			return nil, err
+		}
 	} else {
+		if err := arm(cl, deadline); err != nil {
+			return nil, err
+		}
 		uids, err = cl.UidSearch(imap.NewSearchCriteria())
 		if err != nil {
 			return nil, werr("Search failed: %v", err)
@@ -322,6 +410,7 @@ func listMessages(c Creds, folder string, limit, offset int, query string, keep 
 		return map[string]any{"total": 0, "messages": []any{}, "folder": folder}, nil
 	}
 	// newest first
+	sort.Slice(uids, func(i, j int) bool { return uids[i] < uids[j] })
 	for i, j := 0, len(uids)-1; i < j; i, j = i+1, j-1 {
 		uids[i], uids[j] = uids[j], uids[i]
 	}
@@ -333,6 +422,9 @@ func listMessages(c Creds, folder string, limit, offset int, query string, keep 
 			end := start + batchSize
 			if end > len(uids) {
 				end = len(uids)
+			}
+			if err := arm(cl, deadline); err != nil {
+				return nil, err
 			}
 			page, err := fetchEnvelopes(cl, uids[start:end])
 			if err != nil {
@@ -358,6 +450,9 @@ func listMessages(c Creds, folder string, limit, offset int, query string, keep 
 	if offset+limit > total {
 		limit = total - offset
 	}
+	if err := arm(cl, deadline); err != nil {
+		return nil, err
+	}
 	out, err := fetchEnvelopes(cl, uids[offset:offset+limit])
 	if err != nil {
 		return nil, err
@@ -380,22 +475,72 @@ func isoDate(t time.Time) string {
 	return t.Format(time.RFC3339)
 }
 
-func searchQuery(cl *client.Client, q string) []uint32 {
+func searchQuery(cl *client.Client, q string, deadline time.Time) ([]uint32, error) {
 	q = strings.TrimSpace(q)
 	fields := []string{"From", "To", "Subject"}
 	for _, f := range fields {
+		if err := arm(cl, deadline); err != nil {
+			return nil, err
+		}
 		crit := imap.NewSearchCriteria()
 		crit.Header.Set(f, q)
 		if uids, err := cl.UidSearch(crit); err == nil && len(uids) > 0 {
-			return uids
+			return uids, nil
 		}
+	}
+	if err := arm(cl, deadline); err != nil {
+		return nil, err
 	}
 	crit := imap.NewSearchCriteria()
 	crit.Body = []string{q}
 	if uids, err := cl.UidSearch(crit); err == nil {
-		return uids
+		return uids, nil
 	}
-	return nil
+	return nil, nil
+}
+
+// searchFromDomains returns candidate UIDs whose From header contains any of
+// the allowed domains. Server-side HEADER search keeps huge inboxes cheap;
+// callers still verify every envelope with their exact keep() matcher.
+func searchFromDomains(cl *client.Client, domains []string, deadline time.Time) ([]uint32, error) {
+	seen := map[uint32]bool{}
+	out := make([]uint32, 0)
+	for _, d := range domains {
+		d = strings.TrimSpace(d)
+		if d == "" {
+			continue
+		}
+		if err := arm(cl, deadline); err != nil {
+			return nil, err
+		}
+		crit := imap.NewSearchCriteria()
+		crit.Header.Set("From", d)
+		uids, err := cl.UidSearch(crit)
+		if err != nil {
+			return nil, werr("Search failed: %v", err)
+		}
+		for _, u := range uids {
+			if !seen[u] {
+				seen[u] = true
+				out = append(out, u)
+			}
+		}
+	}
+	return out, nil
+}
+
+func intersectUIDs(a, b []uint32) []uint32 {
+	inB := make(map[uint32]bool, len(b))
+	for _, u := range b {
+		inB[u] = true
+	}
+	out := make([]uint32, 0, len(a))
+	for _, u := range a {
+		if inB[u] {
+			out = append(out, u)
+		}
+	}
+	return out
 }
 
 // FolderOverview returns folders plus the first inbox page.
@@ -416,23 +561,33 @@ func FetchMessage(c Creds, folder string, uid uint32, markSeen bool) (map[string
 	if folder == "" {
 		folder = "INBOX"
 	}
+	deadline := c.deadline()
 	cl, err := connect(c)
 	if err != nil {
 		return nil, err
 	}
-	defer closeClient(cl, true)
+	defer finish(cl, deadline)
 
+	if err := arm(cl, deadline); err != nil {
+		return nil, err
+	}
 	if _, err := cl.Select(folder, !markSeen); err != nil {
 		return nil, werr("Cannot open folder: %s", folder)
 	}
 	section := &imap.BodySectionName{Peek: !markSeen}
 	set := new(imap.SeqSet)
 	set.AddNum(uid)
+	if err := arm(cl, deadline); err != nil {
+		return nil, err
+	}
 	msgs, err := drainMessages(func(ch chan *imap.Message) error {
 		return cl.UidFetch(set, []imap.FetchItem{section.FetchItem(), imap.FetchFlags, imap.FetchUid}, ch)
 	})
-	if err != nil || len(msgs) == 0 {
-		return nil, werr("Message not found")
+	if err != nil {
+		return nil, werr("Fetch failed: %v", err)
+	}
+	if len(msgs) == 0 {
+		return nil, notFound("Message not found")
 	}
 	m := msgs[0]
 	lit := m.GetBody(section)
@@ -447,7 +602,7 @@ func FetchMessage(c Creds, folder string, uid uint32, markSeen bool) (map[string
 	if err != nil {
 		return nil, werr("Parse error: %v", err)
 	}
-	if markSeen {
+	if markSeen && arm(cl, deadline) == nil {
 		_ = cl.UidStore(set, imap.AddFlags, []interface{}{imap.SeenFlag}, nil)
 	}
 	parsed["uid"] = fmt.Sprintf("%d", uid)
@@ -455,7 +610,10 @@ func FetchMessage(c Creds, folder string, uid uint32, markSeen bool) (map[string
 	return parsed, nil
 }
 
-func findTrashFolder(cl *client.Client) string {
+func findTrashFolder(cl *client.Client, deadline time.Time) string {
+	if err := arm(cl, deadline); err != nil {
+		return ""
+	}
 	infos, err := drainMailboxes(func(ch chan *imap.MailboxInfo) error { return cl.List("", "*", ch) })
 	if err != nil {
 		return ""
@@ -496,12 +654,16 @@ func DeleteMessages(c Creds, folder string, uids []uint32, permanent bool) (map[
 	if folder == "" {
 		folder = "INBOX"
 	}
+	deadline := c.deadline()
 	cl, err := connect(c)
 	if err != nil {
 		return nil, err
 	}
-	defer closeClient(cl, true)
+	defer finish(cl, deadline)
 
+	if err := arm(cl, deadline); err != nil {
+		return nil, err
+	}
 	if _, err := cl.Select(folder, false); err != nil {
 		return nil, werr("Cannot open folder: %s", folder)
 	}
@@ -509,32 +671,52 @@ func DeleteMessages(c Creds, folder string, uids []uint32, permanent bool) (map[
 	for _, u := range uids {
 		set.AddNum(u)
 	}
+	expunge := func() {
+		if arm(cl, deadline) == nil {
+			_ = cl.Expunge(nil)
+		}
+	}
 	lf := strings.ToLower(folder)
 	inTrash := strings.Contains(lf, "trash") || strings.Contains(lf, "deleted") || lf == "bin" || lf == "junk" || lf == "spam"
 	if permanent || inTrash {
+		if err := arm(cl, deadline); err != nil {
+			return nil, err
+		}
 		if err := cl.UidStore(set, imap.AddFlags, []interface{}{imap.DeletedFlag}, nil); err != nil {
 			return nil, werr("Delete failed: %v", err)
 		}
-		_ = cl.Expunge(nil)
+		expunge()
 		return map[string]any{"moved": 0, "deleted": len(uids), "target": nil}, nil
 	}
-	trash := findTrashFolder(cl)
+	trash := findTrashFolder(cl, deadline)
 	if trash == "" {
+		if err := arm(cl, deadline); err != nil {
+			return nil, err
+		}
 		if err := cl.UidStore(set, imap.AddFlags, []interface{}{imap.DeletedFlag}, nil); err != nil {
 			return nil, werr("Delete failed: %v", err)
 		}
-		_ = cl.Expunge(nil)
+		expunge()
 		return map[string]any{"moved": 0, "deleted": len(uids), "target": nil}, nil
+	}
+	if err := arm(cl, deadline); err != nil {
+		return nil, err
 	}
 	if err := cl.UidMove(set, trash); err == nil {
 		return map[string]any{"moved": len(uids), "deleted": 0, "target": trash}, nil
 	}
+	if err := arm(cl, deadline); err != nil {
+		return nil, err
+	}
 	if err := cl.UidCopy(set, trash); err != nil {
 		return nil, werr("Failed to copy to %s", trash)
+	}
+	if err := arm(cl, deadline); err != nil {
+		return nil, err
 	}
 	if err := cl.UidStore(set, imap.AddFlags, []interface{}{imap.DeletedFlag}, nil); err != nil {
 		return nil, werr("Delete failed: %v", err)
 	}
-	_ = cl.Expunge(nil)
+	expunge()
 	return map[string]any{"moved": len(uids), "deleted": 0, "target": trash}, nil
 }

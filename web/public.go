@@ -62,7 +62,7 @@ func isMetaSender(addr string) bool {
 func (s *Server) listSessionMessages(sess *store.MailSession, limit, offset int, query string) (map[string]any, error) {
 	creds := s.credsForAccount(sess.Account)
 	if sess.OnlyMeta {
-		return imapx.ListMessagesFiltered(creds, "INBOX", limit, offset, query, isMetaSender)
+		return imapx.ListMessagesFromDomains(creds, "INBOX", limit, offset, query, metaSenderDomains, isMetaSender)
 	}
 	return imapx.ListMessages(creds, "INBOX", limit, offset, query)
 }
@@ -174,13 +174,15 @@ func (s *Server) publicTTL() time.Duration {
 }
 
 func (s *Server) credsForAccount(a *store.Account) imapx.Creds {
+	deadline := time.Now().Add(imapx.RequestBudget)
 	if a.Host != "" && a.Port > 0 {
-		return imapx.Creds{Email: a.Email, Password: a.Password, Host: a.Host, Port: a.Port}
+		return imapx.Creds{Email: a.Email, Password: a.Password, Host: a.Host, Port: a.Port, Deadline: deadline}
 	}
 	c, err := imapx.CredsFor(s.st, a.Email, a.Password)
 	if err != nil {
-		return imapx.Creds{Email: a.Email, Password: a.Password}
+		return imapx.Creds{Email: a.Email, Password: a.Password, Deadline: deadline}
 	}
+	c.Deadline = deadline
 	return c
 }
 

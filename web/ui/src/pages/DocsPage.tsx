@@ -447,8 +447,7 @@ export default function DocsPage() {
                       ['400', 'Invalid parameter'],
                       ['404', 'Unknown / expired token'],
                       ['429', 'Per-IP claim rate limit'],
-                      ['502', 'IMAP mailbox read failed'],
-                      ['503', 'Mailbox pool empty'],
+                      ['503', 'Mailbox pool empty or IMAP mailbox read failed'],
                     ].map(([c, d]) => (
                       <tr key={c} className="border-b border-line last:border-b-0">
                         <td className="px-3.5 py-1.5 font-mono text-ink w-[52px]">{c}</td>

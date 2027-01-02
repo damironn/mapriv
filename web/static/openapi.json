@@ -212,7 +212,7 @@
               }
             }
           },
-          "502": {
+          "503": {
             "description": "Gagal membaca mailbox IMAP",
             "content": {
               "application/json": {
@@ -265,7 +265,7 @@
             }
           },
           "404": {
-            "description": "Token/sesi tidak valid atau pesan di luar filter Meta",
+            "description": "Token/sesi tidak valid, pesan tidak ditemukan, atau di luar filter Meta",
             "content": {
               "application/json": {
                 "schema": {
@@ -274,8 +274,8 @@
               }
             }
           },
-          "502": {
-            "description": "Pesan tidak ditemukan / IMAP error",
+          "503": {
+            "description": "IMAP error",
             "content": {
               "application/json": {
                 "schema": {

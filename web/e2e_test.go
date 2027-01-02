@@ -2532,3 +2532,63 @@ func TestSessionExpiryIsFixed(t *testing.T) {
 		t.Fatalf("inbox read must not extend the lease: %v -> %v", e2, e3)
 	}
 }
+
+// Upstream IMAP failures must come back as 503 JSON and a missing message as
+// 404; origin 502 responses are replaced by Cloudflare's branded error page, so
+// clients would never see the real error.
+func TestMailboxErrorsAvoidOrigin502(t *testing.T) {
+	a, host, port := newApp(t)
+
+	// Reserve a free TCP port, then close it so connections are refused fast.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	deadPort := ln.Addr().(*net.TCPAddr).Port
+	ln.Close()
+
+	broken := &store.Account{
+		Email: "broken@test.local", Password: "x",
+		Server: net.JoinHostPort("127.0.0.1", strconv.Itoa(deadPort)),
+		Host:   "127.0.0.1", Port: deadPort, Status: "valid", IsPublic: true,
+	}
+	if _, err := a.store.UpsertAccount(broken); err != nil {
+		t.Fatalf("seed broken account: %v", err)
+	}
+	healthy := &store.Account{
+		Email: testEmail, Password: testPass,
+		Server: net.JoinHostPort(host, strconv.Itoa(port)),
+		Host:   host, Port: port, Status: "valid", IsPublic: true,
+	}
+	if _, err := a.store.UpsertAccount(healthy); err != nil {
+		t.Fatalf("seed healthy account: %v", err)
+	}
+
+	jar, _ := cookiejar.New(nil)
+	anon := &app{t: t, srv: a.srv, store: a.store, mgr: a.mgr, client: &http.Client{Jar: jar, Timeout: 30 * time.Second}}
+
+	// Claim whichever account comes first; both must be covered below.
+	first := anon.mustOK("POST", "/api/public/session", nil, "")
+	second := anon.mustOK("POST", "/api/public/session", nil, "")
+	for _, s := range []map[string]any{first, second} {
+		tok := s["token"].(string)
+		email := s["email"].(string)
+		if email == "broken@test.local" {
+			code, out := anon.do("GET", "/api/public/session/"+tok+"/messages", nil, "")
+			if code != 503 {
+				t.Fatalf("unreachable IMAP must map to 503 (not 502), got %d: %v", code, out)
+			}
+			if msg, _ := out["error"].(string); msg == "" || out["success"] != false {
+				t.Fatalf("503 body must stay JSON with an error message, got %v", out)
+			}
+			continue
+		}
+		code, out := anon.do("GET", fmt.Sprintf("/api/public/session/%s/message/%d", tok, 999999), nil, "")
+		if code != 404 {
+			t.Fatalf("missing message must map to 404 (not 502), got %d: %v", code, out)
+		}
+		if msg, _ := out["error"].(string); msg == "" || out["success"] != false {
+			t.Fatalf("404 body must stay JSON with an error message, got %v", out)
+		}
+	}
+}

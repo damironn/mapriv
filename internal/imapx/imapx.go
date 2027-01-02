@@ -19,6 +19,9 @@ import (
 const (
 	DialTimeout = 15 * time.Second
 	CmdTimeout  = 20 * time.Second
+	// RequestBudget bounds one IMAP operation end-to-end when the caller did
+	// not set a Creds deadline, so HTTP responses are never cut off mid-flight.
+	RequestBudget = 35 * time.Second
 )
 
 // TLSConfigFor builds the client TLS config. Tests override it to skip verification.
@@ -38,15 +41,17 @@ func Dial(host string, port int) (*client.Client, error) {
 	return c, nil
 }
 
+// closeClient ends an IMAP session. Client.Close is the IMAP CLOSE command
+// (it keeps the TCP connection open), so always Terminate the socket after an
+// optional polite LOGOUT.
 func closeClient(c *client.Client, logout bool) {
 	if c == nil {
 		return
 	}
-	if logout {
+	if logout && c.State() != imap.LogoutState {
 		_ = c.Logout()
-		return
 	}
-	_ = c.Close()
+	_ = c.Terminate()
 }
 
 // CheckResult is one credential check outcome.

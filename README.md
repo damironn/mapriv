@@ -230,7 +230,7 @@ Notes:
 - One mailbox is tied to one active session; other callers get a different address.
 - The session TTL is fixed at claim time (`public_session_minutes`, default 10, up to 30 days). Reads, polling and page refreshes never extend it. When admin enables `public_only_meta`, the session payload reports `only_meta: true` and only Meta senders are visible.
 - Mailboxes are single-use: when a lease expires, is released or deleted, the account row is removed from the database and the pool shrinks by one.
-- Errors use `{"success":false,"error":"..."}` with HTTP `400`, `404`, `429`, `502` or `503`.
+- Errors use `{"success":false,"error":"..."}` with HTTP `400`, `404`, `429` or `503` (IMAP/mailbox failures are `503`, missing messages `404`; `502` is avoided because Cloudflare replaces origin `502` responses with its own error page).
 - SSE endpoints push updates (`stats` for pool counters, `hello`/`mail`/`expired` for a mailbox session). When a proxy buffers `text/event-stream`, the web UI falls back to polling (2s for counters, 10s for the inbox) and the **Live** badge only shows while frames actually arrive.
 
 The full reference (parameters, response bodies, field descriptions, Try it) lives at `/docs`.

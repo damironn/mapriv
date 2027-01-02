@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"mapriv/internal/imapx"
 )
@@ -13,16 +14,27 @@ func (s *Server) mailboxCreds(r *http.Request) (imapx.Creds, bool) {
 	if sess == nil {
 		return imapx.Creds{}, false
 	}
-	return imapx.Creds{Email: sess.Email, Password: sess.Password, Host: sess.Host, Port: sess.Port}, true
+	return imapx.Creds{
+		Email: sess.Email, Password: sess.Password, Host: sess.Host, Port: sess.Port,
+		Deadline: time.Now().Add(imapx.RequestBudget),
+	}, true
 }
 
+// mailboxError writes an IMAP failure as JSON. Upstream failures map to 503,
+// not 502: Cloudflare replaces origin 502 responses with its branded error
+// page, hiding the real error from clients. MailboxError.Status carries
+// explicit codes such as 404 for a missing message.
 func mailboxError(w http.ResponseWriter, err error) {
 	var me *imapx.MailboxError
 	if errors.As(err, &me) {
-		fail(w, 502, me.Msg)
+		status := me.Status
+		if status == 0 {
+			status = 503
+		}
+		fail(w, status, me.Msg)
 		return
 	}
-	fail(w, 502, err.Error())
+	fail(w, 503, err.Error())
 }
 
 func (s *Server) handleMailboxLogin(w http.ResponseWriter, r *http.Request) {
