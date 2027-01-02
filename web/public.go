@@ -71,11 +71,15 @@ const maxPublicTTLMinutes = 43200 // 30 days, same ceiling as admin access links
 
 // Public free-mail gate: only a hash of the shared access key is stored in
 // settings, and the key is required only when the admin enables
-// public_require_key.
+// public_require_key. An optional expiry timestamp invalidates the key without
+// waiting for a rotation.
 const (
-	publicAccessKeyHashSetting = "public_access_key_hash"
-	publicAccessKeyMinLen      = 8
-	publicAccessKeyFailPerMin  = 10
+	publicAccessKeyHashSetting    = "public_access_key_hash"
+	publicAccessKeyExpiresSetting = "public_access_key_expires_at"
+	publicAccessKeyMinLen         = 8
+	publicAccessKeyMaxLen         = 256
+	publicAccessKeyMaxTTLMinutes  = 525600 // 1 year
+	publicAccessKeyFailPerMin     = 10
 )
 
 func hashPublicAccessKey(key string) string {
@@ -86,6 +90,42 @@ func hashPublicAccessKey(key string) string {
 func (s *Server) publicAccessKeyConfigured() bool {
 	v, present, err := s.st.GetSetting(publicAccessKeyHashSetting)
 	return err == nil && present && strings.TrimSpace(v) != ""
+}
+
+// publicAccessKeyExpiry returns the parsed expiry timestamp and whether one is
+// configured. An empty or malformed value means the key never expires.
+func (s *Server) publicAccessKeyExpiry() (time.Time, bool) {
+	v, present, err := s.st.GetSetting(publicAccessKeyExpiresSetting)
+	if err != nil || !present || strings.TrimSpace(v) == "" {
+		return time.Time{}, false
+	}
+	t, err := time.Parse(time.RFC3339, strings.TrimSpace(v))
+	if err != nil {
+		return time.Time{}, false
+	}
+	return t.UTC(), true
+}
+
+func (s *Server) publicAccessKeyExpired() bool {
+	exp, has := s.publicAccessKeyExpiry()
+	return has && !time.Now().UTC().Before(exp)
+}
+
+// publicAccessKeyStatus is the non-secret key metadata returned by the admin
+// settings endpoints.
+func (s *Server) publicAccessKeyStatus() map[string]any {
+	exp, has := s.publicAccessKeyExpiry()
+	var expiresAt any
+	expired := false
+	if has {
+		expiresAt = exp.Format(time.RFC3339)
+		expired = !time.Now().UTC().Before(exp)
+	}
+	return map[string]any{
+		"public_access_key_set":        s.publicAccessKeyConfigured(),
+		"public_access_key_expires_at": expiresAt,
+		"public_access_key_expired":    expired,
+	}
 }
 
 func (s *Server) publicRequireKey() bool {
@@ -115,6 +155,9 @@ func (s *Server) validatePublicAccessKey(r *http.Request, bodyKey string) (bool,
 	got := hashPublicAccessKey(key)
 	if subtle.ConstantTimeCompare([]byte(got), []byte(strings.TrimSpace(stored))) != 1 {
 		return false, "Invalid access key"
+	}
+	if s.publicAccessKeyExpired() {
+		return false, "Access key expired"
 	}
 	return true, ""
 }

@@ -4,7 +4,7 @@ import { Stat, useToast } from '../../components/ui';
 import { api } from '../../lib/api';
 import type { AppStats, SettingItem } from '../../lib/types';
 import { btn, cardCls, fieldCls, inputCls } from '../../lib/ui';
-import { cn } from '../../lib/utils';
+import { cn, fmtDate } from '../../lib/utils';
 
 const LABELS: Record<string, [string, string]> = {
   default_daily_quota: ['Default daily quota', 'Daily checks for new users'],
@@ -24,6 +24,23 @@ function generateAccessKey(): string {
   let binary = '';
   for (const b of bytes) binary += String.fromCharCode(b);
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+// Expiry options for a newly generated or rotated access key (minutes).
+const KEY_TTL_OPTIONS: Array<[string, number]> = [
+  ['Never', 0],
+  ['1 hour', 60],
+  ['1 day', 1440],
+  ['7 days', 10080],
+  ['30 days', 43200],
+  ['90 days', 129600],
+];
+
+interface SettingsResponse {
+  settings?: SettingItem[];
+  public_access_key_set?: boolean;
+  public_access_key_expires_at?: string | null;
+  public_access_key_expired?: boolean;
 }
 
 type TtlUnit = 'min' | 'hour' | 'day';
@@ -52,7 +69,12 @@ export default function SettingsTab() {
   const [values, setValues] = useState<Record<string, number | boolean | string>>({});
   const [ttlUnit, setTtlUnit] = useState<TtlUnit>('min');
   const [keyConfigured, setKeyConfigured] = useState(false);
+  const [keyExpiresAt, setKeyExpiresAt] = useState<string | null>(null);
+  const [keyExpired, setKeyExpired] = useState(false);
+  const [keyTtl, setKeyTtl] = useState(10080);
   const [newKey, setNewKey] = useState('');
+  const [revealedKey, setRevealedKey] = useState('');
+  const [keyBusy, setKeyBusy] = useState(false);
   const [showKey, setShowKey] = useState(false);
   const [msg, setMsg] = useState('');
 
@@ -60,13 +82,15 @@ export default function SettingsTab() {
     try {
       const [s, st] = await Promise.all([
         api<{ stats: AppStats }>('/admin/stats'),
-        api<{ settings: SettingItem[]; public_access_key_set?: boolean }>('/admin/settings'),
+        api<SettingsResponse>('/admin/settings'),
       ]);
       setStats(s.stats);
-      setItems(st.settings);
+      setItems(st.settings || []);
       setKeyConfigured(!!st.public_access_key_set);
+      setKeyExpiresAt(st.public_access_key_expires_at ?? null);
+      setKeyExpired(!!st.public_access_key_expired);
       const v: Record<string, number | boolean | string> = {};
-      for (const it of st.settings) {
+      for (const it of st.settings || []) {
         v[it.key] = it.value === null || it.value === undefined ? '' : it.value;
       }
       const ttl = Number(v['public_session_minutes']);
@@ -85,6 +109,12 @@ export default function SettingsTab() {
     void load();
   }, [load]);
 
+  const applyKeyMeta = (res: SettingsResponse) => {
+    setKeyConfigured(!!res.public_access_key_set);
+    setKeyExpiresAt(res.public_access_key_expires_at ?? null);
+    setKeyExpired(!!res.public_access_key_expired);
+  };
+
   const save = async () => {
     const body: Record<string, unknown> = {};
     for (const it of items) {
@@ -98,13 +128,18 @@ export default function SettingsTab() {
       else if (v !== '' && v !== undefined) body[it.key] = Number(v);
     }
     const key = newKey.trim();
-    if (key) body.public_access_key = key;
+    if (key) {
+      body.public_access_key = key;
+      body.public_access_key_ttl_minutes = keyTtl;
+    }
     try {
-      const res = await api<{ public_access_key_set?: boolean }>('/admin/settings', { method: 'PATCH', body });
+      const res = await api<SettingsResponse>('/admin/settings', { method: 'PATCH', body });
+      applyKeyMeta(res);
       if (key) {
-        setKeyConfigured(!!res.public_access_key_set);
+        setRevealedKey(key);
+        setNewKey('');
         setShowKey(true);
-        setMsg('Saved. Copy the access key now — only its hash is stored and it will not be shown again after reload.');
+        setMsg('Saved. Copy the access key now. Only its hash is stored and it will not be shown again after reload.');
         toast('Access key saved', 'ok');
       } else {
         setMsg('Saved.');
@@ -117,15 +152,44 @@ export default function SettingsTab() {
     }
   };
 
-  const copyNewKey = async () => {
-    if (!newKey.trim()) return;
+  // Generate rotates the key and activates it immediately, so the value shown
+  // is valid for the next claim without an extra Save settings click.
+  const generateNewKey = async () => {
+    if (keyConfigured && !window.confirm('Generate a new access key? The current key stops working immediately.')) return;
+    const key = generateAccessKey();
+    setKeyBusy(true);
     try {
-      await navigator.clipboard.writeText(newKey.trim());
+      const res = await api<SettingsResponse>('/admin/settings', {
+        method: 'PATCH',
+        body: { public_access_key: key, public_access_key_ttl_minutes: keyTtl },
+      });
+      applyKeyMeta(res);
+      setRevealedKey(key);
+      setNewKey('');
+      setShowKey(true);
+      setMsg('New access key generated and active. Copy it now. Only its hash is stored and it will not be shown again after reload.');
+      toast('Access key generated and active', 'ok');
+    } catch (err) {
+      const m = err instanceof Error ? err.message : 'Failed to generate access key';
+      setMsg(m);
+      toast(m, 'err');
+    } finally {
+      setKeyBusy(false);
+    }
+  };
+
+  const copyKey = async () => {
+    const key = (revealedKey || newKey).trim();
+    if (!key) return;
+    try {
+      await navigator.clipboard.writeText(key);
       toast('Access key copied', 'ok');
     } catch {
       toast('Copy failed', 'err');
     }
   };
+
+  const keyExpiryLabel = keyExpiresAt ? `${keyExpired ? 'Expired' : 'Expires'} ${fmtDate(keyExpiresAt)}` : 'No expiry';
 
   const statCards: Array<[string, number]> = stats
     ? [
@@ -223,7 +287,7 @@ export default function SettingsTab() {
                   <input
                     type={showKey ? 'text' : 'password'}
                     className={cn(inputCls, 'flex-1 min-w-[220px] max-w-[440px] font-mono text-[12px]')}
-                    placeholder={keyConfigured ? 'Leave blank to keep current key' : 'Enter access key or generate one'}
+                    placeholder={keyConfigured ? 'Enter a new key or leave blank' : 'Enter access key or generate one'}
                     value={newKey}
                     onChange={(e) => setNewKey(e.target.value)}
                     autoComplete="new-password"
@@ -232,26 +296,56 @@ export default function SettingsTab() {
                   <button
                     type="button"
                     className={btn('default', 'sm')}
-                    onClick={() => {
-                      setNewKey(generateAccessKey());
-                      setShowKey(true);
-                    }}
+                    onClick={() => void generateNewKey()}
+                    disabled={keyBusy}
                   >
-                    Generate
+                    {keyBusy ? 'Generating...' : 'Generate & activate'}
                   </button>
                   <button type="button" className={btn('default', 'sm')} onClick={() => setShowKey((v) => !v)}>
                     {showKey ? 'Hide' : 'Show'}
                   </button>
-                  {newKey.trim() && (
-                    <button type="button" className={btn('default', 'sm')} onClick={copyNewKey}>
+                  {(revealedKey || newKey.trim()) && (
+                    <button type="button" className={btn('default', 'sm')} onClick={() => void copyKey()}>
                       <Copy size={13} /> Copy
                     </button>
                   )}
                 </div>
-                <span className="text-[11.5px] text-dim">
-                  {keyConfigured ? 'Access key configured (stored hashed).' : 'Access key not set.'}
-                  {newKey.trim() ? ' New key will replace the current one when you save.' : ''}
-                  {' '}Minimum 8 characters; generate a random key for best security.
+                <label className="flex flex-wrap items-center gap-2 text-[12px] text-muted">
+                  <span>Expiry for new key</span>
+                  <select
+                    className={cn(inputCls, 'max-w-[150px] py-1.5')}
+                    value={String(keyTtl)}
+                    onChange={(e) => setKeyTtl(Number(e.target.value))}
+                    aria-label="Expiry for new access key"
+                  >
+                    {KEY_TTL_OPTIONS.map(([optLabel, mins]) => (
+                      <option key={optLabel} value={mins}>
+                        {optLabel}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                {revealedKey && (
+                  <div className="rounded-lg border border-line bg-[#0b0e14] p-2.5">
+                    <div className="text-[11px] uppercase tracking-wider text-dim font-bold mb-1">
+                      New access key (shown once)
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <code className="font-mono text-[12px] text-accent2 break-all">
+                        {showKey ? revealedKey : '•'.repeat(revealedKey.length)}
+                      </code>
+                      <button type="button" className={btn('default', 'sm')} onClick={() => void copyKey()}>
+                        <Copy size={13} /> Copy
+                      </button>
+                    </div>
+                  </div>
+                )}
+                <span className={cn('text-[11.5px]', keyExpired ? 'text-bad' : 'text-dim')}>
+                  {keyConfigured
+                    ? `${keyExpired ? 'Access key expired' : 'Access key configured'} (stored hashed). ${keyExpiryLabel}.`
+                    : 'Access key not set.'}
+                  {newKey.trim() ? ' The typed key replaces the current one when you save.' : ''}
+                  {' '}Generate & activate rotates the key immediately; minimum 8 characters.
                 </span>
               </div>
             );

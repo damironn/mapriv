@@ -175,18 +175,21 @@ export default function FreeMail() {
         const keyErr = lastErr instanceof ApiError && lastErr.status === 401;
         if (keyErr) {
           if (providedKey === undefined) writeStoredAccessKey('');
+          const expired = lastErr instanceof ApiError && /expired/i.test(lastErr.message);
           setKeyError(
-            providedKey !== undefined
-              ? 'Invalid access key'
-              : storedKey
-                ? 'Access key is invalid or was rotated'
-                : 'Enter the access key to claim a mailbox',
+            expired
+              ? 'Access key expired. Ask the administrator for a new key.'
+              : providedKey !== undefined
+                ? 'Invalid access key'
+                : storedKey
+                  ? 'Access key is invalid or was rotated'
+                  : 'Enter the access key to claim a mailbox',
           );
           if (oldToken) {
             // Keep the current mailbox when only the new claim was denied.
             setAddrState('ready');
             setKeyPrompt(true);
-            toast('Access key required to change address', 'err');
+            toast(expired ? 'Access key expired' : 'Access key required to change address', 'err');
           } else {
             sessionRef.current = null;
             setSession(null);

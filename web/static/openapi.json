@@ -52,7 +52,7 @@
           "Session"
         ],
         "summary": "Klaim satu mailbox (eksklusif)",
-        "description": "Mengambil satu mailbox publik yang sedang tidak dipakai dan membuat sesi. Mailbox yang sama tidak akan diberikan ke pemanggil lain selama sesi aktif. Dibatasi public_claim_per_minute per IP (default 30); pool kosong → 503. TTL diatur lewat setting admin public_session_minutes (default 10 menit, maks 30 hari). Jika admin mengaktifkan public_only_meta, sesi publik hanya menampilkan pesan dari domain Meta dan payload membawa only_meta=true. Jika admin mengaktifkan public_require_key, klaim baru wajib menyertakan access key lewat header X-Access-Key atau field JSON key; key salah/tidak ada → 401 dan percobaan gagal dibatasi 10/menit per IP. Sesi aktif dan link /m/<token> tidak memerlukan key.",
+        "description": "Mengambil satu mailbox publik yang sedang tidak dipakai dan membuat sesi. Mailbox yang sama tidak akan diberikan ke pemanggil lain selama sesi aktif. Dibatasi public_claim_per_minute per IP (default 30); pool kosong → 503. TTL diatur lewat setting admin public_session_minutes (default 10 menit, maks 30 hari). Jika admin mengaktifkan public_only_meta, sesi publik hanya menampilkan pesan dari domain Meta dan payload membawa only_meta=true. Jika admin mengaktifkan public_require_key, klaim baru wajib menyertakan access key lewat header X-Access-Key atau field JSON key; key salah/tidak ada/kedaluwarsa → 401 (\"Access key expired\" bila kedaluwarsa) dan percobaan gagal dibatasi 10/menit per IP. Sesi aktif dan link /m/<token> tidak memerlukan key.",
         "parameters": [
           {
             "name": "X-Access-Key",
@@ -82,7 +82,7 @@
         },
         "responses": {
           "401": {
-            "description": "Access key tidak ada/tidak valid saat public_require_key aktif",
+            "description": "Access key tidak ada, tidak valid, atau kedaluwarsa saat public_require_key aktif",
             "content": {
               "application/json": {
                 "schema": {

@@ -1455,6 +1455,7 @@ func TestFreeMailAccessKeyGate(t *testing.T) {
 	}
 	for _, email := range []string{
 		"key1@test.local", "key2@test.local", "key3@test.local", "key4@test.local", "key5@test.local",
+		"key6@test.local", "key7@test.local", "key8@test.local", "key9@test.local", "key10@test.local",
 	} {
 		seed(email, true)
 	}
@@ -1482,6 +1483,9 @@ func TestFreeMailAccessKeyGate(t *testing.T) {
 	// never returned by settings responses.
 	if code, _ := a.do("PATCH", "/admin/settings", map[string]any{"public_require_key": true}, ""); code != 400 {
 		t.Fatalf("expected 400 enabling gate without key, got %d", code)
+	}
+	if code, _ := a.do("PATCH", "/admin/settings", map[string]any{"public_access_key_ttl_minutes": 60}, ""); code != 400 {
+		t.Fatalf("expected 400 setting expiry without a configured key, got %d", code)
 	}
 	if code, _ := a.do("PATCH", "/admin/settings", map[string]any{"public_access_key": "short"}, ""); code != 400 {
 		t.Fatalf("expected 400 for too-short access key, got %d", code)
@@ -1567,6 +1571,58 @@ func TestFreeMailAccessKeyGate(t *testing.T) {
 	s3 := anon.mustOK("POST", "/api/public/session", map[string]string{"key": newKey}, "")
 	anon.mustOK("POST", "/api/public/session/"+s3["token"].(string)+"/release", map[string]any{"permanent": false}, "")
 
+	// Rotating with a TTL sets an expiry and keeps accepting the key until then.
+	expKey := "expiring-secret-key-789"
+	updExp := a.mustOK("PATCH", "/admin/settings", map[string]any{
+		"public_access_key": expKey, "public_access_key_ttl_minutes": 60,
+	}, "")
+	if updExp["public_access_key_expires_at"] == nil || updExp["public_access_key_expired"] != false {
+		t.Fatalf("expected key expiry metadata, got %v", updExp)
+	}
+	sExp := anon.mustOK("POST", "/api/public/session", map[string]string{"key": expKey}, "")
+	anon.mustOK("POST", "/api/public/session/"+sExp["token"].(string)+"/release", map[string]any{"permanent": false}, "")
+
+	// Invalid TTL values are rejected.
+	for _, ttl := range []any{-1, publicAccessKeyMaxTTLMinutes + 1, "soon"} {
+		if code, _ := a.do("PATCH", "/admin/settings", map[string]any{"public_access_key_ttl_minutes": ttl}, ""); code != 400 {
+			t.Fatalf("expected 400 for ttl %v, got %d", ttl, code)
+		}
+	}
+
+	// Once the expiry passes, the same (correct) key is rejected as expired.
+	if err := a.store.SetSetting(publicAccessKeyExpiresSetting, time.Now().UTC().Add(-time.Minute).Format(time.RFC3339)); err != nil {
+		t.Fatalf("set past expiry: %v", err)
+	}
+	if code, out := anon.do("POST", "/api/public/session", map[string]string{"key": expKey}, ""); code != 401 || out["error"] != "Access key expired" {
+		t.Fatalf("expected 401 access key expired, got %d %v", code, out)
+	}
+	settingsExp := a.mustOK("GET", "/admin/settings", nil, "")
+	if settingsExp["public_access_key_expired"] != true || settingsExp["public_access_key_expires_at"] == nil {
+		t.Fatalf("expected expired key metadata on GET, got %v", settingsExp)
+	}
+
+	// An expired key cannot be used to enable the gate, but renewing its TTL works.
+	a.mustOK("PATCH", "/admin/settings", map[string]any{"public_require_key": false}, "")
+	if code, _ := a.do("PATCH", "/admin/settings", map[string]any{"public_require_key": true}, ""); code != 400 {
+		t.Fatalf("expected 400 enabling gate with expired key, got %d", code)
+	}
+	renewed := a.mustOK("PATCH", "/admin/settings", map[string]any{"public_access_key_ttl_minutes": 60}, "")
+	if renewed["public_access_key_expired"] != false || renewed["public_access_key_expires_at"] == nil {
+		t.Fatalf("expected renewed expiry, got %v", renewed)
+	}
+	sRenewed := anon.mustOK("POST", "/api/public/session", map[string]string{"key": expKey}, "")
+	anon.mustOK("POST", "/api/public/session/"+sRenewed["token"].(string)+"/release", map[string]any{"permanent": false}, "")
+	a.mustOK("PATCH", "/admin/settings", map[string]any{"public_require_key": true}, "")
+
+	// A fresh key without a TTL never expires and clears the old expiry.
+	freshKey := "fresh-secret-key-000"
+	updFresh := a.mustOK("PATCH", "/admin/settings", map[string]any{"public_access_key": freshKey}, "")
+	if updFresh["public_access_key_expires_at"] != nil || updFresh["public_access_key_expired"] != false {
+		t.Fatalf("expected no expiry after plain rotation, got %v", updFresh)
+	}
+	sFresh := anon.mustOK("POST", "/api/public/session", map[string]string{"key": freshKey}, "")
+	anon.mustOK("POST", "/api/public/session/"+sFresh["token"].(string)+"/release", map[string]any{"permanent": false}, "")
+
 	// Turning the gate off restores keyless claims.
 	a.mustOK("PATCH", "/admin/settings", map[string]any{"public_require_key": false}, "")
 	if pub := anon.mustOK("GET", "/api/public/mailboxes", nil, ""); pub["require_key"] != false {
@@ -1574,6 +1630,9 @@ func TestFreeMailAccessKeyGate(t *testing.T) {
 	}
 	s4 := anon.mustOK("POST", "/api/public/session", nil, "")
 	_ = s4
+	if code, _ := a.do("PATCH", "/admin/settings", map[string]any{"public_access_key": "off-after-ttl", "public_access_key_ttl_minutes": 0}, ""); code != 200 {
+		t.Fatalf("expected 200 clearing expiry with ttl=0, got %d", code)
+	}
 }
 
 func TestFreeMailAccessKeyRateLimit(t *testing.T) {
