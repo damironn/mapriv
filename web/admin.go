@@ -312,9 +312,7 @@ func (s *Server) settingItems() []map[string]any {
 }
 
 func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
-	resp := s.publicAccessKeyStatus()
-	resp["settings"] = s.settingItems()
-	ok(w, resp)
+	ok(w, map[string]any{"settings": s.settingItems()})
 }
 
 func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
@@ -323,61 +321,10 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "Invalid request body")
 		return
 	}
-
-	// The access key is write-only: clients send a new key in public_access_key,
-	// and only its SHA-256 hash is stored. An omitted/blank field keeps the
-	// existing key; a non-empty field rotates it. public_access_key_ttl_minutes
-	// sets the expiry (0 = never); rotating without a TTL clears the old expiry.
-	newKey := ""
-	if raw, exists := data["public_access_key"]; exists {
-		str, isStr := raw.(string)
-		if !isStr {
-			fail(w, 400, "public_access_key must be string")
+	for _, legacy := range []string{"public_access_key", "public_access_key_ttl_minutes"} {
+		if _, exists := data[legacy]; exists {
+			fail(w, 400, legacy+" was replaced by the key management API (/admin/keys)")
 			return
-		}
-		newKey = strings.TrimSpace(str)
-		if newKey != "" {
-			if len(newKey) < publicAccessKeyMinLen {
-				fail(w, 400, "public_access_key must be at least 8 characters")
-				return
-			}
-			if len(newKey) > publicAccessKeyMaxLen {
-				fail(w, 400, "public_access_key is too long")
-				return
-			}
-		}
-	}
-	var ttlPtr *int
-	if raw, exists := data["public_access_key_ttl_minutes"]; exists {
-		n, isInt := toInt(raw)
-		if !isInt {
-			fail(w, 400, "public_access_key_ttl_minutes must be integer")
-			return
-		}
-		if n < 0 || n > publicAccessKeyMaxTTLMinutes {
-			fail(w, 400, "public_access_key_ttl_minutes is out of range")
-			return
-		}
-		ttlPtr = &n
-	}
-	if ttlPtr != nil && newKey == "" && !s.publicAccessKeyConfigured() {
-		fail(w, 400, "Set an access key before setting its expiry")
-		return
-	}
-	nowT := time.Now().UTC()
-	resultExpiry, hasResultExpiry := s.publicAccessKeyExpiry()
-	if newKey != "" {
-		// Rotation drops the previous key's expiry unless a TTL is provided.
-		resultExpiry, hasResultExpiry = time.Time{}, false
-		if ttlPtr != nil && *ttlPtr > 0 {
-			resultExpiry = nowT.Add(time.Duration(*ttlPtr) * time.Minute)
-			hasResultExpiry = true
-		}
-	} else if ttlPtr != nil {
-		resultExpiry, hasResultExpiry = time.Time{}, false
-		if *ttlPtr > 0 {
-			resultExpiry = nowT.Add(time.Duration(*ttlPtr) * time.Minute)
-			hasResultExpiry = true
 		}
 	}
 	wasRequire := s.st.GetSettingBool("public_require_key", false)
@@ -385,22 +332,22 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	if raw, exists := data["public_require_key"]; exists {
 		requireKey = toBool(raw)
 	}
-	if requireKey && newKey == "" && !s.publicAccessKeyConfigured() {
-		fail(w, 400, "Set an access key before requiring it")
-		return
-	}
-	if !wasRequire && requireKey && hasResultExpiry && !nowT.Before(resultExpiry) {
-		fail(w, 400, "Access key is expired; generate a new key before requiring it")
-		return
+	if !wasRequire && requireKey {
+		active, err := s.activeAccessKeyCount()
+		if err != nil {
+			fail(w, 500, err.Error())
+			return
+		}
+		if active == 0 {
+			fail(w, 400, "Add an active access key before requiring it")
+			return
+		}
 	}
 
 	type settingUpdate struct{ key, value string }
-	updates := make([]settingUpdate, 0, len(data)+1)
+	updates := make([]settingUpdate, 0, len(data))
 	updated := []string{}
 	for key, raw := range data {
-		if key == "public_access_key" || key == "public_access_key_ttl_minutes" {
-			continue
-		}
 		meta, exists := settingRegistry[key]
 		if !exists {
 			continue
@@ -431,27 +378,13 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 			updated = append(updated, key)
 		}
 	}
-	if newKey != "" {
-		updates = append(updates, settingUpdate{publicAccessKeyHashSetting, hashPublicAccessKey(newKey)})
-		updated = append(updated, "public_access_key")
-	}
-	if newKey != "" || ttlPtr != nil {
-		expires := ""
-		if hasResultExpiry {
-			expires = resultExpiry.Format(time.RFC3339)
-		}
-		updates = append(updates, settingUpdate{publicAccessKeyExpiresSetting, expires})
-		updated = append(updated, "public_access_key_expires_at")
-	}
 	for _, u := range updates {
 		if err := s.st.SetSetting(u.key, u.value); err != nil {
 			fail(w, 500, err.Error())
 			return
 		}
 	}
-	resp := s.publicAccessKeyStatus()
-	resp["updated"] = updated
-	ok(w, resp)
+	ok(w, map[string]any{"settings": s.settingItems(), "updated": updated})
 }
 
 func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request) {

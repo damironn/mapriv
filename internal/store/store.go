@@ -37,6 +37,14 @@ CREATE TABLE IF NOT EXISTS settings (
   value TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS public_access_keys (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL DEFAULT '',
+  hash TEXT NOT NULL UNIQUE,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL DEFAULT '',
+  last_used_at TEXT NOT NULL DEFAULT ''
+);
 CREATE TABLE IF NOT EXISTS sessions (
   token TEXT PRIMARY KEY,
   user_id INTEGER NOT NULL,
@@ -110,6 +118,7 @@ CREATE INDEX IF NOT EXISTS idx_accounts_checked ON accounts(last_checked_at);
 CREATE INDEX IF NOT EXISTS idx_jobs_started ON check_jobs(started_at);
 CREATE INDEX IF NOT EXISTS idx_mail_sessions_expires ON mail_sessions(expires_at);
 CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
+CREATE INDEX IF NOT EXISTS idx_public_access_keys_expires ON public_access_keys(expires_at);
 `
 
 func now() string { return time.Now().UTC().Format(time.RFC3339) }
@@ -216,7 +225,9 @@ func migrate(db *sql.DB) error {
 			return err
 		}
 	}
-	return nil
+	// The pre-key-management single access key lived in settings; move it into
+	// public_access_keys so it shows up (and expires) like any other key.
+	return migrateLegacyAccessKey(db)
 }
 
 func (s *Store) Close() error { return s.db.Close() }

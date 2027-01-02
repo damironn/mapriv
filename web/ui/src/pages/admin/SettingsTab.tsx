@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Copy, Save } from 'lucide-react';
+import { Copy, Save, Trash2 } from 'lucide-react';
 import { Stat, useToast } from '../../components/ui';
 import { api } from '../../lib/api';
 import type { AppStats, SettingItem } from '../../lib/types';
-import { btn, cardCls, fieldCls, inputCls } from '../../lib/ui';
+import { badge, btn, cardCls, fieldCls, inputCls } from '../../lib/ui';
 import { cn, fmtDate } from '../../lib/utils';
 
 const LABELS: Record<string, [string, string]> = {
@@ -14,19 +14,11 @@ const LABELS: Record<string, [string, string]> = {
   auto_publish: ['Auto publish', 'Valid results go straight to the pool'],
   public_session_minutes: ['Public session TTL', 'Free-mail lease (10 min, 3 days, 7 days, up to 30 days)'],
   public_only_meta: ['Free mail: Only Meta messages', 'Free-mail sessions only show messages from Meta sender domains'],
-  public_require_key: ['Free mail: require access key', 'Only visitors with the access key can claim a new free mailbox'],
+  public_require_key: ['Free mail: require access key', 'Only visitors with an active access key (see Free mail access keys below) can claim a new free mailbox'],
   public_claim_per_minute: ['Claim rate limit', 'Claims per minute per IP (0 = unlimited)'],
 };
 
-function generateAccessKey(): string {
-  const bytes = new Uint8Array(24);
-  crypto.getRandomValues(bytes);
-  let binary = '';
-  for (const b of bytes) binary += String.fromCharCode(b);
-  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
-
-// Expiry options for a newly generated or rotated access key (minutes).
+// Expiry options for a newly created access key (minutes).
 const KEY_TTL_OPTIONS: Array<[string, number]> = [
   ['Never', 0],
   ['1 hour', 60],
@@ -38,9 +30,21 @@ const KEY_TTL_OPTIONS: Array<[string, number]> = [
 
 interface SettingsResponse {
   settings?: SettingItem[];
-  public_access_key_set?: boolean;
-  public_access_key_expires_at?: string | null;
-  public_access_key_expired?: boolean;
+}
+
+interface AccessKeyItem {
+  id: number;
+  name: string;
+  created_at: string;
+  expires_at: string | null;
+  last_used_at: string | null;
+  expired: boolean;
+}
+
+interface KeysResponse {
+  keys?: AccessKeyItem[];
+  active?: number;
+  require_key?: boolean;
 }
 
 type TtlUnit = 'min' | 'hour' | 'day';
@@ -68,27 +72,35 @@ export default function SettingsTab() {
   const [items, setItems] = useState<SettingItem[]>([]);
   const [values, setValues] = useState<Record<string, number | boolean | string>>({});
   const [ttlUnit, setTtlUnit] = useState<TtlUnit>('min');
-  const [keyConfigured, setKeyConfigured] = useState(false);
-  const [keyExpiresAt, setKeyExpiresAt] = useState<string | null>(null);
-  const [keyExpired, setKeyExpired] = useState(false);
+  const [keys, setKeys] = useState<AccessKeyItem[]>([]);
+  const [activeKeys, setActiveKeys] = useState(0);
+  const [keyName, setKeyName] = useState('');
+  const [customKey, setCustomKey] = useState('');
+  const [showCustom, setShowCustom] = useState(false);
   const [keyTtl, setKeyTtl] = useState(10080);
-  const [newKey, setNewKey] = useState('');
   const [revealedKey, setRevealedKey] = useState('');
   const [keyBusy, setKeyBusy] = useState(false);
+  const [revokingId, setRevokingId] = useState<number | null>(null);
   const [showKey, setShowKey] = useState(false);
   const [msg, setMsg] = useState('');
 
+  const reloadKeys = useCallback(async () => {
+    const kr = await api<KeysResponse>('/admin/keys');
+    setKeys(kr.keys || []);
+    setActiveKeys(kr.active ?? 0);
+  }, []);
+
   const load = useCallback(async () => {
     try {
-      const [s, st] = await Promise.all([
+      const [s, st, kr] = await Promise.all([
         api<{ stats: AppStats }>('/admin/stats'),
         api<SettingsResponse>('/admin/settings'),
+        api<KeysResponse>('/admin/keys'),
       ]);
       setStats(s.stats);
       setItems(st.settings || []);
-      setKeyConfigured(!!st.public_access_key_set);
-      setKeyExpiresAt(st.public_access_key_expires_at ?? null);
-      setKeyExpired(!!st.public_access_key_expired);
+      setKeys(kr.keys || []);
+      setActiveKeys(kr.active ?? 0);
       const v: Record<string, number | boolean | string> = {};
       for (const it of st.settings || []) {
         v[it.key] = it.value === null || it.value === undefined ? '' : it.value;
@@ -109,12 +121,6 @@ export default function SettingsTab() {
     void load();
   }, [load]);
 
-  const applyKeyMeta = (res: SettingsResponse) => {
-    setKeyConfigured(!!res.public_access_key_set);
-    setKeyExpiresAt(res.public_access_key_expires_at ?? null);
-    setKeyExpired(!!res.public_access_key_expired);
-  };
-
   const save = async () => {
     const body: Record<string, unknown> = {};
     for (const it of items) {
@@ -127,24 +133,11 @@ export default function SettingsTab() {
       if (it.type === 'bool') body[it.key] = !!v;
       else if (v !== '' && v !== undefined) body[it.key] = Number(v);
     }
-    const key = newKey.trim();
-    if (key) {
-      body.public_access_key = key;
-      body.public_access_key_ttl_minutes = keyTtl;
-    }
     try {
-      const res = await api<SettingsResponse>('/admin/settings', { method: 'PATCH', body });
-      applyKeyMeta(res);
-      if (key) {
-        setRevealedKey(key);
-        setNewKey('');
-        setShowKey(true);
-        setMsg('Saved. Copy the access key now. Only its hash is stored and it will not be shown again after reload.');
-        toast('Access key saved', 'ok');
-      } else {
-        setMsg('Saved.');
-        toast('Settings saved', 'ok');
-      }
+      await api<SettingsResponse>('/admin/settings', { method: 'PATCH', body });
+      await reloadKeys();
+      setMsg('Saved.');
+      toast('Settings saved', 'ok');
     } catch (err) {
       const m = err instanceof Error ? err.message : 'Failed to save';
       setMsg(m);
@@ -152,25 +145,33 @@ export default function SettingsTab() {
     }
   };
 
-  // Generate rotates the key and activates it immediately, so the value shown
-  // is valid for the next claim without an extra Save settings click.
-  const generateNewKey = async () => {
-    if (keyConfigured && !window.confirm('Generate a new access key? The current key stops working immediately.')) return;
-    const key = generateAccessKey();
+  // Create adds a key without touching existing ones. The server generates the
+  // value unless a custom key is supplied; plaintext is shown once.
+  const createKey = async (useCustom: boolean) => {
+    const manual = customKey.trim();
+    if (useCustom && manual.length < 8) {
+      setMsg('Custom key must be at least 8 characters');
+      toast('Custom key must be at least 8 characters', 'err');
+      return;
+    }
     setKeyBusy(true);
     try {
-      const res = await api<SettingsResponse>('/admin/settings', {
-        method: 'PATCH',
-        body: { public_access_key: key, public_access_key_ttl_minutes: keyTtl },
-      });
-      applyKeyMeta(res);
-      setRevealedKey(key);
-      setNewKey('');
+      const body: Record<string, unknown> = { name: keyName.trim(), ttl_minutes: keyTtl };
+      if (useCustom) body.key = manual;
+      const res = await api<{ key: string; item: AccessKeyItem }>('/admin/keys', { method: 'POST', body });
+      setRevealedKey(res.key);
       setShowKey(true);
-      setMsg('New access key generated and active. Copy it now. Only its hash is stored and it will not be shown again after reload.');
-      toast('Access key generated and active', 'ok');
+      setCustomKey('');
+      setKeyName('');
+      setMsg(
+        useCustom
+          ? 'Access key added. Copy it now; only its hash is stored and it will not be shown again after reload.'
+          : 'New access key generated. Existing keys keep working. Copy it now; only its hash is stored.',
+      );
+      toast(useCustom ? 'Access key added' : 'Access key generated', 'ok');
+      await reloadKeys();
     } catch (err) {
-      const m = err instanceof Error ? err.message : 'Failed to generate access key';
+      const m = err instanceof Error ? err.message : 'Failed to create access key';
       setMsg(m);
       toast(m, 'err');
     } finally {
@@ -178,8 +179,32 @@ export default function SettingsTab() {
     }
   };
 
+  const revokeKey = async (k: AccessKeyItem) => {
+    const label = k.name ? `"${k.name}" (#${k.id})` : `#${k.id}`;
+    if (
+      !window.confirm(
+        `Revoke access key ${label}? Future claims with this key stop working immediately. Existing mailbox sessions and other keys stay valid.`,
+      )
+    ) {
+      return;
+    }
+    setRevokingId(k.id);
+    try {
+      await api<{ revoked: boolean }>(`/admin/keys/${k.id}`, { method: 'DELETE' });
+      toast('Access key revoked', 'ok');
+      setMsg('Access key revoked. Existing mailbox sessions are unaffected.');
+      await reloadKeys();
+    } catch (err) {
+      const m = err instanceof Error ? err.message : 'Failed to revoke access key';
+      setMsg(m);
+      toast(m, 'err');
+    } finally {
+      setRevokingId(null);
+    }
+  };
+
   const copyKey = async () => {
-    const key = (revealedKey || newKey).trim();
+    const key = revealedKey.trim();
     if (!key) return;
     try {
       await navigator.clipboard.writeText(key);
@@ -189,7 +214,7 @@ export default function SettingsTab() {
     }
   };
 
-  const keyExpiryLabel = keyExpiresAt ? `${keyExpired ? 'Expired' : 'Expires'} ${fmtDate(keyExpiresAt)}` : 'No expiry';
+  const requireKeyOn = !!values['public_require_key'];
 
   const statCards: Array<[string, number]> = stats
     ? [
@@ -267,89 +292,6 @@ export default function SettingsTab() {
               </div>
             );
           }
-          if (it.key === 'public_require_key') {
-            return (
-              <div key={it.key} className="flex flex-col gap-2.5 rounded-lg border border-line p-3">
-                <label className="flex items-start gap-2.5 text-[13px] text-muted">
-                  <input
-                    type="checkbox"
-                    className="mt-0.5"
-                    checked={!!values[it.key]}
-                    onChange={(e) => setValues({ ...values, [it.key]: e.target.checked })}
-                  />
-                  <span>
-                    <b className="text-ink">{label}</b>
-                    <br />
-                    <span className="text-xs text-dim">{hint}</span>
-                  </span>
-                </label>
-                <div className="flex flex-wrap items-center gap-2">
-                  <input
-                    type={showKey ? 'text' : 'password'}
-                    className={cn(inputCls, 'flex-1 min-w-[220px] max-w-[440px] font-mono text-[12px]')}
-                    placeholder={keyConfigured ? 'Enter a new key or leave blank' : 'Enter access key or generate one'}
-                    value={newKey}
-                    onChange={(e) => setNewKey(e.target.value)}
-                    autoComplete="new-password"
-                    aria-label="Free mail access key"
-                  />
-                  <button
-                    type="button"
-                    className={btn('default', 'sm')}
-                    onClick={() => void generateNewKey()}
-                    disabled={keyBusy}
-                  >
-                    {keyBusy ? 'Generating...' : 'Generate & activate'}
-                  </button>
-                  <button type="button" className={btn('default', 'sm')} onClick={() => setShowKey((v) => !v)}>
-                    {showKey ? 'Hide' : 'Show'}
-                  </button>
-                  {(revealedKey || newKey.trim()) && (
-                    <button type="button" className={btn('default', 'sm')} onClick={() => void copyKey()}>
-                      <Copy size={13} /> Copy
-                    </button>
-                  )}
-                </div>
-                <label className="flex flex-wrap items-center gap-2 text-[12px] text-muted">
-                  <span>Expiry for new key</span>
-                  <select
-                    className={cn(inputCls, 'max-w-[150px] py-1.5')}
-                    value={String(keyTtl)}
-                    onChange={(e) => setKeyTtl(Number(e.target.value))}
-                    aria-label="Expiry for new access key"
-                  >
-                    {KEY_TTL_OPTIONS.map(([optLabel, mins]) => (
-                      <option key={optLabel} value={mins}>
-                        {optLabel}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                {revealedKey && (
-                  <div className="rounded-lg border border-line bg-[#0b0e14] p-2.5">
-                    <div className="text-[11px] uppercase tracking-wider text-dim font-bold mb-1">
-                      New access key (shown once)
-                    </div>
-                    <div className="flex items-center justify-between gap-2">
-                      <code className="font-mono text-[12px] text-accent2 break-all">
-                        {showKey ? revealedKey : '•'.repeat(revealedKey.length)}
-                      </code>
-                      <button type="button" className={btn('default', 'sm')} onClick={() => void copyKey()}>
-                        <Copy size={13} /> Copy
-                      </button>
-                    </div>
-                  </div>
-                )}
-                <span className={cn('text-[11.5px]', keyExpired ? 'text-bad' : 'text-dim')}>
-                  {keyConfigured
-                    ? `${keyExpired ? 'Access key expired' : 'Access key configured'} (stored hashed). ${keyExpiryLabel}.`
-                    : 'Access key not set.'}
-                  {newKey.trim() ? ' The typed key replaces the current one when you save.' : ''}
-                  {' '}Generate & activate rotates the key immediately; minimum 8 characters.
-                </span>
-              </div>
-            );
-          }
           if (it.type === 'bool') {
             return (
               <label key={it.key} className="flex items-start gap-2.5 text-[13px] text-muted">
@@ -389,6 +331,150 @@ export default function SettingsTab() {
           </button>
           <span className="text-xs text-dim">{msg}</span>
         </div>
+      </div>
+
+      <div className={cn(cardCls, 'p-4 mt-3 flex flex-col gap-3')}>
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <b className="text-[13px] text-ink">Free mail access keys</b>
+            <div className="text-xs text-dim">
+              Any active key works for new claims while <code>public_require_key</code> is on. Adding or generating a key
+              keeps existing keys working; revoking one only blocks future claims with that key. Expired keys are deleted
+              automatically (key rows only; sessions and other keys stay). Minimum 8 characters.
+            </div>
+          </div>
+          <span className={badge(activeKeys > 0 ? 'ok' : 'warn')}>{activeKeys} active</span>
+        </div>
+
+        {requireKeyOn && activeKeys === 0 && (
+          <div className="rounded-lg border border-[#5c4a1f] bg-[#241f0f]/60 px-3 py-2 text-[12px] text-[#ffe1a0]">
+            Require-key is on but no active key exists, so new claims will be rejected until you add one.
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-end gap-2">
+          <label className={cn(fieldCls, 'flex-1 min-w-[180px] max-w-[260px]')}>
+            Label
+            <input
+              className={inputCls}
+              value={keyName}
+              maxLength={80}
+              placeholder="optional, e.g. bot-a"
+              onChange={(e) => setKeyName(e.target.value)}
+            />
+          </label>
+          <label className={cn(fieldCls, 'max-w-[150px]')}>
+            Expiry for new key
+            <select
+              className={cn(inputCls, 'py-1.5')}
+              value={String(keyTtl)}
+              onChange={(e) => setKeyTtl(Number(e.target.value))}
+              aria-label="Expiry for new access key"
+            >
+              {KEY_TTL_OPTIONS.map(([optLabel, mins]) => (
+                <option key={optLabel} value={mins}>
+                  {optLabel}
+                </option>
+              ))}
+            </select>
+          </label>
+          <button
+            type="button"
+            className={btn('primary', 'sm')}
+            onClick={() => void createKey(false)}
+            disabled={keyBusy}
+          >
+            {keyBusy ? 'Working...' : 'Generate new key'}
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-end gap-2">
+          <label className={cn(fieldCls, 'flex-1 min-w-[220px] max-w-[440px]')}>
+            Or add your own key
+            <input
+              type={showCustom ? 'text' : 'password'}
+              className={cn(inputCls, 'font-mono text-[12px]')}
+              value={customKey}
+              placeholder="min 8 characters"
+              autoComplete="new-password"
+              onChange={(e) => setCustomKey(e.target.value)}
+            />
+          </label>
+          <button type="button" className={btn('default', 'sm')} onClick={() => setShowCustom((v) => !v)}>
+            {showCustom ? 'Hide' : 'Show'}
+          </button>
+          <button
+            type="button"
+            className={btn('default', 'sm')}
+            onClick={() => void createKey(true)}
+            disabled={keyBusy || !customKey.trim()}
+          >
+            Add custom key
+          </button>
+        </div>
+
+        {revealedKey && (
+          <div className="rounded-lg border border-line bg-[#0b0e14] p-2.5">
+            <div className="mb-1 text-[11px] font-bold uppercase tracking-wider text-dim">
+              New access key (shown once)
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <code className="break-all font-mono text-[12px] text-accent2">
+                {showKey ? revealedKey : '•'.repeat(revealedKey.length)}
+              </code>
+              <div className="flex items-center gap-1.5">
+                <button type="button" className={btn('default', 'sm')} onClick={() => setShowKey((v) => !v)}>
+                  {showKey ? 'Hide' : 'Show'}
+                </button>
+                <button type="button" className={btn('default', 'sm')} onClick={() => void copyKey()}>
+                  <Copy size={13} /> Copy
+                </button>
+                <button type="button" className={btn('ghost', 'sm')} onClick={() => setRevealedKey('')}>
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {keys.length === 0 ? (
+          <div className="text-xs text-dim">No access keys yet.</div>
+        ) : (
+          <div className="flex flex-col gap-2">
+            {keys.map((k) => {
+              const lastActive = activeKeys <= 1 && !k.expired && requireKeyOn;
+              return (
+                <div
+                  key={k.id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-white/[0.02] px-3 py-2"
+                >
+                  <div className="flex min-w-0 flex-col gap-0.5">
+                    <div className="flex flex-wrap items-center gap-2 text-[13px] font-semibold text-ink">
+                      <span className="truncate">{k.name || `Key #${k.id}`}</span>
+                      <span className={badge(k.expired ? 'bad' : 'ok')}>{k.expired ? 'Expired' : 'Active'}</span>
+                    </div>
+                    <div className="text-[11.5px] text-dim">
+                      Added {fmtDate(k.created_at)} ·{' '}
+                      {k.expires_at
+                        ? `${k.expired ? 'Expired' : 'Expires'} ${fmtDate(k.expires_at)}`
+                        : 'Never expires'}{' '}
+                      · Last used {k.last_used_at ? fmtDate(k.last_used_at) : 'never'}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className={btn('danger', 'sm')}
+                    onClick={() => void revokeKey(k)}
+                    disabled={revokingId === k.id || lastActive}
+                    title={lastActive ? 'Add another active key or turn off require-key first' : 'Revoke this key'}
+                  >
+                    <Trash2 size={13} /> {revokingId === k.id ? 'Revoking...' : 'Revoke'}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
     </div>
   );

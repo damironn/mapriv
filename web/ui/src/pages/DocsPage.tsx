@@ -263,12 +263,15 @@ export default function DocsPage() {
               <li>
                 When admin enables{' '}
                 <code className="font-mono text-[12px] bg-white/5 px-1.5 py-0.5 rounded text-ink">public_require_key</code>,
-                new claims need the shared access key; send it in the{' '}
+                new claims need any active access key from admin <b>Settings → Free mail access keys</b>; send it in the{' '}
                 <code className="font-mono text-[12px] bg-white/5 px-1.5 py-0.5 rounded text-ink">X-Access-Key</code>{' '}
                 header or JSON body <code className="font-mono text-[12px] bg-white/5 px-1.5 py-0.5 rounded text-ink">{'{"key":"..."}'}</code>.
-                Keys can have an expiry; an expired key returns 401{' '}
-                <code className="font-mono text-[12px] bg-white/5 px-1.5 py-0.5 rounded text-ink">Access key expired</code>.
-                Active sessions and <code className="font-mono text-[12px] bg-white/5 px-1.5 py-0.5 rounded text-ink">/m/&#123;token&#125;</code>{' '}
+                Multiple keys can be active at once: adding a key keeps existing keys working, and revoking one only blocks
+                future claims with that key (existing sessions and other keys stay valid). Keys can have an expiry; an expired
+                key returns 401{' '}
+                <code className="font-mono text-[12px] bg-white/5 px-1.5 py-0.5 rounded text-ink">Access key expired</code>{' '}
+                and is deleted automatically (key rows only; sessions are untouched). Active sessions and{' '}
+                <code className="font-mono text-[12px] bg-white/5 px-1.5 py-0.5 rounded text-ink">/m/&#123;token&#125;</code>{' '}
                 links keep working without the key.
               </li>
             </ul>
@@ -310,7 +313,7 @@ export default function DocsPage() {
               <Endpoint
                 method="POST"
                 path="/api/public/session"
-                desc={'Claim one free mailbox. Rate limit: public_claim_per_minute per IP (default 30). TTL: public_session_minutes (default 10 minutes, max 30 days). When admin enables public_require_key, send the shared key via X-Access-Key header or JSON body {"key":"..."}. Expired keys return 401 "Access key expired".'}
+                desc={'Claim one free mailbox. Rate limit: public_claim_per_minute per IP (default 30). TTL: public_session_minutes (default 10 minutes, max 30 days). When admin enables public_require_key, send any active access key via X-Access-Key header or JSON body {"key":"..."}. Revoked keys are rejected like invalid keys; expired keys return 401 "Access key expired".'}
                 response={`{
   "success": true,
   "token": "8be151c29d0f7a3de14e8fe8",
@@ -320,7 +323,7 @@ export default function DocsPage() {
   "available": 12,
   "endpoints": { "messages": "/api/public/session/8be151.../messages", ... }
 }`}
-                note="401 = access key required/invalid/expired when public_require_key is on · 429 = rate limited · 503 = pool empty · only_meta follows admin setting public_only_meta"
+                note="401 = access key required/invalid/revoked/expired when public_require_key is on · 429 = rate limited · 503 = pool empty · only_meta follows admin setting public_only_meta"
               />
               <Endpoint
                 method="GET"

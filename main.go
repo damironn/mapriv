@@ -133,6 +133,8 @@ func main() {
 		tick := 0
 		for range t.C {
 			_ = st.CleanupMailSessions()
+			// Expired access keys are deleted as key rows only; sessions survive.
+			_, _ = st.PurgeExpiredAccessKeys(time.Now().UTC())
 			tick++
 			if tick%5 == 0 {
 				_, _ = st.DedupeAccounts()

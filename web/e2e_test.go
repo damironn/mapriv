@@ -1479,31 +1479,73 @@ func TestFreeMailAccessKeyGate(t *testing.T) {
 
 	a.mustOK("POST", "/auth/login", map[string]string{"username": adminUser, "password": adminPass}, "")
 
-	// Cannot enable the gate without a configured key, and keys are hashed and
-	// never returned by settings responses.
+	// The legacy single-key settings fields are gone; the gate cannot be
+	// enabled without at least one active key.
 	if code, _ := a.do("PATCH", "/admin/settings", map[string]any{"public_require_key": true}, ""); code != 400 {
 		t.Fatalf("expected 400 enabling gate without key, got %d", code)
 	}
+	if code, _ := a.do("PATCH", "/admin/settings", map[string]any{"public_access_key": "super-secret-key-123"}, ""); code != 400 {
+		t.Fatalf("expected 400 for removed public_access_key settings field, got %d", code)
+	}
 	if code, _ := a.do("PATCH", "/admin/settings", map[string]any{"public_access_key_ttl_minutes": 60}, ""); code != 400 {
-		t.Fatalf("expected 400 setting expiry without a configured key, got %d", code)
+		t.Fatalf("expected 400 for removed public_access_key_ttl_minutes field, got %d", code)
 	}
-	if code, _ := a.do("PATCH", "/admin/settings", map[string]any{"public_access_key": "short"}, ""); code != 400 {
-		t.Fatalf("expected 400 for too-short access key, got %d", code)
+	for _, body := range []map[string]any{
+		{"key": "short"},
+		{"ttl_minutes": -1},
+		{"ttl_minutes": publicAccessKeyMaxTTLMinutes + 1},
+		{"name": strings.Repeat("n", publicAccessKeyMaxNameLen+1)},
+	} {
+		if code, _ := a.do("POST", "/admin/keys", body, ""); code != 400 {
+			t.Fatalf("expected 400 for create body %v, got %d", body, code)
+		}
 	}
-	key := "super-secret-key-123"
-	upd := a.mustOK("PATCH", "/admin/settings", map[string]any{"public_access_key": key}, "")
-	if upd["public_access_key_set"] != true {
-		t.Fatalf("expected public_access_key_set=true, got %v", upd)
+
+	// Server-generated key works, is returned once, and the list never exposes
+	// the plaintext or its hash.
+	created1 := a.mustOK("POST", "/admin/keys", map[string]any{"name": "bot-a", "ttl_minutes": 60}, "")
+	key1, _ := created1["key"].(string)
+	if len(key1) < publicAccessKeyMinLen {
+		t.Fatalf("expected generated key of at least %d chars, got %q", publicAccessKeyMinLen, key1)
 	}
-	if strings.Contains(fmt.Sprint(upd), key) {
-		t.Fatalf("settings update leaked access key: %v", upd)
+	item1, _ := created1["item"].(map[string]any)
+	if item1 == nil || item1["name"] != "bot-a" || item1["expires_at"] == nil || item1["expired"] != false {
+		t.Fatalf("unexpected created key metadata: %v", created1)
 	}
-	settings := a.mustOK("GET", "/admin/settings", nil, "")
-	if settings["public_access_key_set"] != true {
-		t.Fatalf("expected public_access_key_set=true on GET, got %v", settings)
+	list1 := a.mustOK("GET", "/admin/keys", nil, "")
+	if list1["active"] != float64(1) || list1["total"] != float64(1) {
+		t.Fatalf("expected one active key, got %v", list1)
 	}
-	if strings.Contains(fmt.Sprint(settings), key) || strings.Contains(fmt.Sprint(settings), "public_access_key_hash") {
-		t.Fatalf("settings GET leaked key/hash: %v", settings)
+	dump := fmt.Sprint(list1)
+	if strings.Contains(dump, key1) || strings.Contains(dump, hashPublicAccessKey(key1)) || strings.Contains(dump, "hash") {
+		t.Fatalf("key list leaked plaintext/hash: %v", list1)
+	}
+
+	// Adding another key keeps the first one active.
+	key2 := "second-secret-key-456"
+	created2 := a.mustOK("POST", "/admin/keys", map[string]any{"name": "web", "key": key2}, "")
+	if created2["key"] != key2 {
+		t.Fatalf("expected custom key echoed once, got %v", created2)
+	}
+	if code, _ := a.do("POST", "/admin/keys", map[string]any{"key": key2}, ""); code != 400 {
+		t.Fatalf("expected 400 for duplicate key, got %d", code)
+	}
+	list2 := a.mustOK("GET", "/admin/keys", nil, "")
+	if list2["active"] != float64(2) || list2["total"] != float64(2) {
+		t.Fatalf("expected two active keys after adding the second, got %v", list2)
+	}
+	var id1, id2 int64
+	for _, raw := range list2["keys"].([]any) {
+		k := raw.(map[string]any)
+		switch k["name"] {
+		case "bot-a":
+			id1 = int64(k["id"].(float64))
+		case "web":
+			id2 = int64(k["id"].(float64))
+		}
+	}
+	if id1 == 0 || id2 == 0 {
+		t.Fatalf("missing key ids in list: %v", list2)
 	}
 
 	a.mustOK("PATCH", "/admin/settings", map[string]any{"public_require_key": true}, "")
@@ -1543,17 +1585,19 @@ func TestFreeMailAccessKeyGate(t *testing.T) {
 		t.Fatalf("expected 401 for wrong body key, got %d", code)
 	}
 
-	// Valid key via header; active session still works without the key.
-	code, out := claimHeader(key)
+	// Both keys work simultaneously: key1 via header, key2 via JSON body.
+	code, out := claimHeader(key1)
 	if code != 200 || out["token"] == nil {
-		t.Fatalf("expected claim with valid header key, got %d %v", code, out)
+		t.Fatalf("expected claim with key1 header, got %d %v", code, out)
 	}
-	anon.mustOK("GET", "/api/public/session/"+out["token"].(string), nil, "")
-	anon.mustOK("POST", "/api/public/session/"+out["token"].(string)+"/release", map[string]any{"permanent": false}, "")
+	keepToken1 := out["token"].(string)
+	s2 := anon.mustOK("POST", "/api/public/session", map[string]string{"key": key2}, "")
+	keepToken2 := s2["token"].(string)
 
-	// Valid key via JSON body.
-	s2 := anon.mustOK("POST", "/api/public/session", map[string]string{"key": key}, "")
-	anon.mustOK("POST", "/api/public/session/"+s2["token"].(string)+"/release", map[string]any{"permanent": false}, "")
+	// Active sessions keep working without the key.
+	anon.mustOK("GET", "/api/public/session/"+keepToken1, nil, "")
+	anon.mustOK("GET", "/api/public/session/"+keepToken2, nil, "")
+	anon.mustOK("POST", "/api/public/session/"+keepToken1+"/release", map[string]any{"permanent": false}, "")
 
 	// Admin access links are not blocked by the free-mail key gate.
 	link, err := a.store.CreateAdminLink(linkAcc.ID, 30*time.Minute, false)
@@ -1562,76 +1606,154 @@ func TestFreeMailAccessKeyGate(t *testing.T) {
 	}
 	anon.mustOK("GET", "/api/public/session/"+link.Token, nil, "")
 
-	// Rotating the key invalidates the old key immediately for new claims.
-	newKey := "rotated-secret-key-456"
-	a.mustOK("PATCH", "/admin/settings", map[string]any{"public_access_key": newKey}, "")
-	if code, _ := claimHeader(key); code != 401 {
-		t.Fatalf("expected old key to be rejected after rotation, got %d", code)
+	// Revoking key1 invalidates only key1; key2 and existing sessions survive.
+	if rev := a.mustOK("DELETE", fmt.Sprintf("/admin/keys/%d", id1), nil, ""); rev["revoked"] != true {
+		t.Fatalf("expected revoked=true, got %v", rev)
 	}
-	s3 := anon.mustOK("POST", "/api/public/session", map[string]string{"key": newKey}, "")
+	if code, _ := claimHeader(key1); code != 401 {
+		t.Fatalf("expected revoked key1 to be rejected, got %d", code)
+	}
+	anon.mustOK("GET", "/api/public/session/"+keepToken2, nil, "")
+	s3 := anon.mustOK("POST", "/api/public/session", map[string]string{"key": key2}, "")
 	anon.mustOK("POST", "/api/public/session/"+s3["token"].(string)+"/release", map[string]any{"permanent": false}, "")
 
-	// Rotating with a TTL sets an expiry and keeps accepting the key until then.
+	// Expired keys are rejected as expired; listing purges the key row only.
 	expKey := "expiring-secret-key-789"
-	updExp := a.mustOK("PATCH", "/admin/settings", map[string]any{
-		"public_access_key": expKey, "public_access_key_ttl_minutes": 60,
-	}, "")
-	if updExp["public_access_key_expires_at"] == nil || updExp["public_access_key_expired"] != false {
-		t.Fatalf("expected key expiry metadata, got %v", updExp)
-	}
-	sExp := anon.mustOK("POST", "/api/public/session", map[string]string{"key": expKey}, "")
-	anon.mustOK("POST", "/api/public/session/"+sExp["token"].(string)+"/release", map[string]any{"permanent": false}, "")
-
-	// Invalid TTL values are rejected.
-	for _, ttl := range []any{-1, publicAccessKeyMaxTTLMinutes + 1, "soon"} {
-		if code, _ := a.do("PATCH", "/admin/settings", map[string]any{"public_access_key_ttl_minutes": ttl}, ""); code != 400 {
-			t.Fatalf("expected 400 for ttl %v, got %d", ttl, code)
-		}
-	}
-
-	// Once the expiry passes, the same (correct) key is rejected as expired.
-	if err := a.store.SetSetting(publicAccessKeyExpiresSetting, time.Now().UTC().Add(-time.Minute).Format(time.RFC3339)); err != nil {
-		t.Fatalf("set past expiry: %v", err)
+	if _, err := a.store.CreateAccessKey("old", hashPublicAccessKey(expKey), time.Now().UTC().Add(-time.Minute), true); err != nil {
+		t.Fatalf("seed expired key: %v", err)
 	}
 	if code, out := anon.do("POST", "/api/public/session", map[string]string{"key": expKey}, ""); code != 401 || out["error"] != "Access key expired" {
 		t.Fatalf("expected 401 access key expired, got %d %v", code, out)
 	}
-	settingsExp := a.mustOK("GET", "/admin/settings", nil, "")
-	if settingsExp["public_access_key_expired"] != true || settingsExp["public_access_key_expires_at"] == nil {
-		t.Fatalf("expected expired key metadata on GET, got %v", settingsExp)
+	afterExp := a.mustOK("GET", "/admin/keys", nil, "")
+	if afterExp["active"] != float64(1) || afterExp["total"] != float64(1) {
+		t.Fatalf("expected expired key purged on list, got %v", afterExp)
 	}
+	// Purging erased the key row only: the existing session is still valid.
+	anon.mustOK("GET", "/api/public/session/"+keepToken2, nil, "")
 
-	// An expired key cannot be used to enable the gate, but renewing its TTL works.
+	// The last active key cannot be revoked while the gate requires a key.
+	if code, _ := a.do("DELETE", fmt.Sprintf("/admin/keys/%d", id2), nil, ""); code != 400 {
+		t.Fatalf("expected 400 revoking last active key while require-key is on, got %d", code)
+	}
+	if code, _ := a.do("DELETE", "/admin/keys/999999", nil, ""); code != 404 {
+		t.Fatalf("expected 404 revoking unknown key, got %d", code)
+	}
+	// Turning the gate off allows revoking the last key and keyless claims.
 	a.mustOK("PATCH", "/admin/settings", map[string]any{"public_require_key": false}, "")
-	if code, _ := a.do("PATCH", "/admin/settings", map[string]any{"public_require_key": true}, ""); code != 400 {
-		t.Fatalf("expected 400 enabling gate with expired key, got %d", code)
+	if rev := a.mustOK("DELETE", fmt.Sprintf("/admin/keys/%d", id2), nil, ""); rev["revoked"] != true {
+		t.Fatalf("expected revoke last key with gate off, got %v", rev)
 	}
-	renewed := a.mustOK("PATCH", "/admin/settings", map[string]any{"public_access_key_ttl_minutes": 60}, "")
-	if renewed["public_access_key_expired"] != false || renewed["public_access_key_expires_at"] == nil {
-		t.Fatalf("expected renewed expiry, got %v", renewed)
-	}
-	sRenewed := anon.mustOK("POST", "/api/public/session", map[string]string{"key": expKey}, "")
-	anon.mustOK("POST", "/api/public/session/"+sRenewed["token"].(string)+"/release", map[string]any{"permanent": false}, "")
-	a.mustOK("PATCH", "/admin/settings", map[string]any{"public_require_key": true}, "")
-
-	// A fresh key without a TTL never expires and clears the old expiry.
-	freshKey := "fresh-secret-key-000"
-	updFresh := a.mustOK("PATCH", "/admin/settings", map[string]any{"public_access_key": freshKey}, "")
-	if updFresh["public_access_key_expires_at"] != nil || updFresh["public_access_key_expired"] != false {
-		t.Fatalf("expected no expiry after plain rotation, got %v", updFresh)
-	}
-	sFresh := anon.mustOK("POST", "/api/public/session", map[string]string{"key": freshKey}, "")
-	anon.mustOK("POST", "/api/public/session/"+sFresh["token"].(string)+"/release", map[string]any{"permanent": false}, "")
-
-	// Turning the gate off restores keyless claims.
-	a.mustOK("PATCH", "/admin/settings", map[string]any{"public_require_key": false}, "")
+	anon.mustOK("GET", "/api/public/session/"+keepToken2, nil, "")
+	anon.mustOK("POST", "/api/public/session/"+keepToken2+"/release", map[string]any{"permanent": false}, "")
 	if pub := anon.mustOK("GET", "/api/public/mailboxes", nil, ""); pub["require_key"] != false {
 		t.Fatalf("expected require_key=false after disabling, got %v", pub)
 	}
 	s4 := anon.mustOK("POST", "/api/public/session", nil, "")
 	_ = s4
-	if code, _ := a.do("PATCH", "/admin/settings", map[string]any{"public_access_key": "off-after-ttl", "public_access_key_ttl_minutes": 0}, ""); code != 200 {
-		t.Fatalf("expected 200 clearing expiry with ttl=0, got %d", code)
+	// With no active key left, the gate cannot be re-enabled.
+	if code, _ := a.do("PATCH", "/admin/settings", map[string]any{"public_require_key": true}, ""); code != 400 {
+		t.Fatalf("expected 400 enabling gate with zero keys, got %d", code)
+	}
+	// A fresh key without TTL never expires and enables the gate again.
+	fresh := a.mustOK("POST", "/admin/keys", map[string]any{"name": "fresh"}, "")
+	freshKey, _ := fresh["key"].(string)
+	if it, _ := fresh["item"].(map[string]any); it == nil || it["expires_at"] != nil {
+		t.Fatalf("expected no expiry for fresh key, got %v", fresh)
+	}
+	a.mustOK("PATCH", "/admin/settings", map[string]any{"public_require_key": true}, "")
+	sFresh := anon.mustOK("POST", "/api/public/session", map[string]string{"key": freshKey}, "")
+	anon.mustOK("POST", "/api/public/session/"+sFresh["token"].(string)+"/release", map[string]any{"permanent": false}, "")
+}
+
+func TestLegacyAccessKeyMigration(t *testing.T) {
+	legacyKey := "legacy-super-secret-key"
+	legacyHash := hashPublicAccessKey(legacyKey)
+
+	path := filepath.Join(t.TempDir(), "legacy.db")
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatalf("open legacy store: %v", err)
+	}
+	if err := st.SetSetting("public_access_key_hash", legacyHash); err != nil {
+		t.Fatalf("set legacy hash: %v", err)
+	}
+	if err := st.SetSetting("public_access_key_expires_at", time.Now().UTC().Add(time.Hour).Format(time.RFC3339)); err != nil {
+		t.Fatalf("set legacy expiry: %v", err)
+	}
+	if err := st.SetSetting("public_require_key", "true"); err != nil {
+		t.Fatalf("set require_key: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("close legacy store: %v", err)
+	}
+	st, err = store.Open(path)
+	if err != nil {
+		t.Fatalf("reopen legacy store: %v", err)
+	}
+	t.Cleanup(func() { st.Close() })
+	keys, err := st.ListAccessKeys()
+	if err != nil {
+		t.Fatalf("list migrated keys: %v", err)
+	}
+	if len(keys) != 1 || keys[0].Hash != legacyHash || keys[0].Name != "migrated" || keys[0].ExpiresAt == "" {
+		t.Fatalf("expected legacy key migrated with expiry, got %+v", keys)
+	}
+	for _, legacySetting := range []string{"public_access_key_hash", "public_access_key_expires_at"} {
+		if _, present, err := st.GetSetting(legacySetting); err != nil || present {
+			t.Fatalf("legacy setting %s must be removed after migration (present=%v err=%v)", legacySetting, present, err)
+		}
+	}
+
+	// The migrated key is accepted by the live gate.
+	if _, err := st.UpsertAccount(&store.Account{
+		Email: "migrated@test.local", Password: "x", Server: "127.0.0.1:1",
+		Host: "127.0.0.1", Port: 1, Status: "valid", IsPublic: true,
+	}); err != nil {
+		t.Fatalf("seed account: %v", err)
+	}
+	mgr := checkrun.New(st)
+	mgr.Pace = 0
+	srv := New(st, mgr, Env{DefaultDailyQuota: 1000, DBPath: "test.db"})
+	ts := httptest.NewServer(srv)
+	t.Cleanup(ts.Close)
+	req, err := http.NewRequest("POST", ts.URL+"/api/public/session", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Access-Key", legacyKey)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("claim with migrated key: %v", err)
+	}
+	defer resp.Body.Close()
+	var out map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	if resp.StatusCode != 200 || out["token"] == nil {
+		t.Fatalf("expected migrated key claim to succeed, got %d %v", resp.StatusCode, out)
+	}
+
+	// An expired legacy key is migrated and purged immediately.
+	path2 := filepath.Join(t.TempDir(), "legacy-expired.db")
+	st2, err := store.Open(path2)
+	if err != nil {
+		t.Fatalf("open legacy-expired store: %v", err)
+	}
+	if err := st2.SetSetting("public_access_key_hash", legacyHash); err != nil {
+		t.Fatalf("set legacy hash: %v", err)
+	}
+	if err := st2.SetSetting("public_access_key_expires_at", time.Now().UTC().Add(-time.Minute).Format(time.RFC3339)); err != nil {
+		t.Fatalf("set past legacy expiry: %v", err)
+	}
+	st2.Close()
+	st2, err = store.Open(path2)
+	if err != nil {
+		t.Fatalf("reopen legacy-expired store: %v", err)
+	}
+	t.Cleanup(func() { st2.Close() })
+	if expiredKeys, err := st2.ListAccessKeys(); err != nil || len(expiredKeys) != 0 {
+		t.Fatalf("expected expired legacy key purged at startup, got %+v err=%v", expiredKeys, err)
 	}
 }
 
@@ -1646,7 +1768,8 @@ func TestFreeMailAccessKeyRateLimit(t *testing.T) {
 	}
 	a.mustOK("POST", "/auth/login", map[string]string{"username": adminUser, "password": adminPass}, "")
 	key := "rate-limit-secret-key"
-	a.mustOK("PATCH", "/admin/settings", map[string]any{"public_access_key": key, "public_require_key": true}, "")
+	a.mustOK("POST", "/admin/keys", map[string]any{"key": key}, "")
+	a.mustOK("PATCH", "/admin/settings", map[string]any{"public_require_key": true}, "")
 
 	jar, _ := cookiejar.New(nil)
 	anon := &app{t: t, srv: a.srv, store: a.store, mgr: a.mgr,

@@ -69,17 +69,16 @@ func (s *Server) listSessionMessages(sess *store.MailSession, limit, offset int,
 
 const maxPublicTTLMinutes = 43200 // 30 days, same ceiling as admin access links
 
-// Public free-mail gate: only a hash of the shared access key is stored in
-// settings, and the key is required only when the admin enables
-// public_require_key. An optional expiry timestamp invalidates the key without
-// waiting for a rotation.
+// Public free-mail gate: access keys live in public_access_keys (hash only) and
+// are required for new claims only when the admin enables public_require_key.
+// Any active key is accepted; keys can expire, be revoked individually, or be
+// generated alongside existing ones without invalidating them.
 const (
-	publicAccessKeyHashSetting    = "public_access_key_hash"
-	publicAccessKeyExpiresSetting = "public_access_key_expires_at"
-	publicAccessKeyMinLen         = 8
-	publicAccessKeyMaxLen         = 256
-	publicAccessKeyMaxTTLMinutes  = 525600 // 1 year
-	publicAccessKeyFailPerMin     = 10
+	publicAccessKeyMinLen        = 8
+	publicAccessKeyMaxLen        = 256
+	publicAccessKeyMaxNameLen    = 80
+	publicAccessKeyMaxTTLMinutes = 525600 // 1 year
+	publicAccessKeyFailPerMin    = 10
 )
 
 func hashPublicAccessKey(key string) string {
@@ -87,44 +86,22 @@ func hashPublicAccessKey(key string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func (s *Server) publicAccessKeyConfigured() bool {
-	v, present, err := s.st.GetSetting(publicAccessKeyHashSetting)
-	return err == nil && present && strings.TrimSpace(v) != ""
-}
-
-// publicAccessKeyExpiry returns the parsed expiry timestamp and whether one is
-// configured. An empty or malformed value means the key never expires.
-func (s *Server) publicAccessKeyExpiry() (time.Time, bool) {
-	v, present, err := s.st.GetSetting(publicAccessKeyExpiresSetting)
-	if err != nil || !present || strings.TrimSpace(v) == "" {
-		return time.Time{}, false
+// accessKeyView is the non-secret metadata returned by the admin key APIs.
+func accessKeyView(k store.AccessKey, nowT time.Time) map[string]any {
+	var expiresAt, lastUsedAt any
+	if k.ExpiresAt != "" {
+		expiresAt = k.ExpiresAt
 	}
-	t, err := time.Parse(time.RFC3339, strings.TrimSpace(v))
-	if err != nil {
-		return time.Time{}, false
-	}
-	return t.UTC(), true
-}
-
-func (s *Server) publicAccessKeyExpired() bool {
-	exp, has := s.publicAccessKeyExpiry()
-	return has && !time.Now().UTC().Before(exp)
-}
-
-// publicAccessKeyStatus is the non-secret key metadata returned by the admin
-// settings endpoints.
-func (s *Server) publicAccessKeyStatus() map[string]any {
-	exp, has := s.publicAccessKeyExpiry()
-	var expiresAt any
-	expired := false
-	if has {
-		expiresAt = exp.Format(time.RFC3339)
-		expired = !time.Now().UTC().Before(exp)
+	if k.LastUsedAt != "" {
+		lastUsedAt = k.LastUsedAt
 	}
 	return map[string]any{
-		"public_access_key_set":        s.publicAccessKeyConfigured(),
-		"public_access_key_expires_at": expiresAt,
-		"public_access_key_expired":    expired,
+		"id":           k.ID,
+		"name":         k.Name,
+		"created_at":   k.CreatedAt,
+		"expires_at":   expiresAt,
+		"last_used_at": lastUsedAt,
+		"expired":      k.Expired(nowT),
 	}
 }
 
@@ -132,8 +109,8 @@ func (s *Server) publicRequireKey() bool {
 	return s.st.GetSettingBool("public_require_key", false)
 }
 
-// validatePublicAccessKey returns (ok, errorMessage). When the gate is on, the
-// key is accepted through the X-Access-Key header or JSON body field "key".
+// validatePublicAccessKey returns (ok, errorMessage). When the gate is on, any
+// active key is accepted through the X-Access-Key header or JSON body "key".
 func (s *Server) validatePublicAccessKey(r *http.Request, bodyKey string) (bool, string) {
 	if !s.publicRequireKey() {
 		return true, ""
@@ -145,20 +122,32 @@ func (s *Server) validatePublicAccessKey(r *http.Request, bodyKey string) (bool,
 	if key == "" {
 		return false, "Access key required"
 	}
-	if len(key) > 256 {
+	if len(key) > publicAccessKeyMaxLen {
 		return false, "Invalid access key"
 	}
-	stored, present, err := s.st.GetSetting(publicAccessKeyHashSetting)
-	if err != nil || !present || strings.TrimSpace(stored) == "" {
+	keys, err := s.st.ListAccessKeys()
+	if err != nil {
+		return false, "Access key check failed"
+	}
+	if len(keys) == 0 {
 		return false, "Access key is not configured"
 	}
 	got := hashPublicAccessKey(key)
-	if subtle.ConstantTimeCompare([]byte(got), []byte(strings.TrimSpace(stored))) != 1 {
+	nowT := time.Now().UTC()
+	var matched *store.AccessKey
+	for i := range keys {
+		if subtle.ConstantTimeCompare([]byte(got), []byte(keys[i].Hash)) == 1 {
+			matched = &keys[i]
+			break
+		}
+	}
+	if matched == nil {
 		return false, "Invalid access key"
 	}
-	if s.publicAccessKeyExpired() {
+	if matched.Expired(nowT) {
 		return false, "Access key expired"
 	}
+	s.st.TouchAccessKey(matched.ID, nowT)
 	return true, ""
 }
 

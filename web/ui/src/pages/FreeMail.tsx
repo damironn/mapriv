@@ -182,7 +182,7 @@ export default function FreeMail() {
               : providedKey !== undefined
                 ? 'Invalid access key'
                 : storedKey
-                  ? 'Access key is invalid or was rotated'
+                  ? 'Access key is invalid or was revoked'
                   : 'Enter the access key to claim a mailbox',
           );
           if (oldToken) {
